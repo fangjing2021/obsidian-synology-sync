@@ -4,35 +4,151 @@ export interface HttpRequestOptions {
   url: string;
   method?: 'GET' | 'POST';
   headers?: Record<string, string>;
-  body?: string | ArrayBuffer | FormData;
+  body?: string | ArrayBuffer;
 }
 
 export interface HttpResponse {
   status: number;
   headers?: Record<string, string>;
-  json?: any;
+  json?: unknown;
   arrayBuffer?: ArrayBuffer;
   text?: string;
 }
 
 export type HttpRequester = (options: HttpRequestOptions) => Promise<HttpResponse>;
+export type SessionRefreshHandler = () => Promise<string>;
+
+export const SESSION_EXPIRED_CODES = new Set([105, 106, 107, 119]);
+
+export class SynologyApiError extends Error {
+  public readonly code?: number;
+
+  constructor(message: string, code?: number) {
+    super(message);
+    this.name = 'SynologyApiError';
+    this.code = code;
+  }
+}
+
+export function isSessionExpiredError(err: unknown): boolean {
+  return (
+    err instanceof SynologyApiError &&
+    err.code !== undefined &&
+    SESSION_EXPIRED_CODES.has(err.code)
+  );
+}
+
+export interface SynoApiErrorPayload {
+  code?: number;
+}
+
+export interface SynoApiResponse<T = Record<string, unknown>> {
+  success: boolean;
+  data?: T;
+  error?: SynoApiErrorPayload;
+}
+
+export interface SynoRawFileItem {
+  path: string;
+  name?: string;
+  isdir?: boolean;
+  code?: number;
+  additional?: {
+    time?: {
+      mtime?: number;
+    };
+    size?: number;
+    md5?: string;
+  };
+}
+
+export interface RemoteFileMeta {
+  mtime: number;
+  size: number;
+  md5?: string;
+}
+
+interface LoginData {
+  sid?: string;
+}
+
+interface FileListData {
+  total?: number;
+  offset?: number;
+  files?: SynoRawFileItem[];
+}
+
+function asSynoResponse<T>(raw: unknown): SynoApiResponse<T> | null {
+  if (!raw || typeof raw !== 'object') {
+    return null;
+  }
+  return raw as SynoApiResponse<T>;
+}
+
+function generateMultipartBoundary(): string {
+  const randomSuffix =
+    typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+      ? crypto.randomUUID().replace(/-/g, '')
+      : `${Date.now().toString(36)}${Math.random().toString(36).slice(2)}`;
+  return `----SynoSyncFormBoundary${randomSuffix}`;
+}
 
 export class SynologyApiClient {
   private baseUrl: string;
   private sid: string = '';
   private http: HttpRequester;
+  private onSessionExpired?: SessionRefreshHandler;
+  private refreshPromise: Promise<string> | null = null;
 
-  constructor(baseUrl: string, http: HttpRequester) {
+  constructor(
+    baseUrl: string,
+    http: HttpRequester,
+    onSessionExpired?: SessionRefreshHandler
+  ) {
     this.baseUrl = baseUrl.replace(/\/+$/, '');
     this.http = http;
+    this.onSessionExpired = onSessionExpired;
   }
 
-  setSid(sid: string) {
+  setOnSessionExpired(handler?: SessionRefreshHandler): void {
+    this.onSessionExpired = handler;
+  }
+
+  setSid(sid: string): void {
     this.sid = sid;
   }
 
   getSid(): string {
     return this.sid;
+  }
+
+  private async refreshSession(): Promise<string> {
+    if (!this.onSessionExpired) {
+      throw new Error('No session refresh handler configured');
+    }
+    if (!this.refreshPromise) {
+      this.refreshPromise = this.onSessionExpired()
+        .then((newSid) => {
+          this.sid = newSid;
+          return newSid;
+        })
+        .finally(() => {
+          this.refreshPromise = null;
+        });
+    }
+    return this.refreshPromise;
+  }
+
+  private async withSessionRetry<T>(op: () => Promise<T>): Promise<T> {
+    try {
+      return await op();
+    } catch (err: unknown) {
+      if (this.onSessionExpired && isSessionExpiredError(err)) {
+        await this.refreshSession();
+        return await op();
+      }
+      throw err;
+    }
   }
 
   async login(account: string, passwd: string, otpCode?: string): Promise<string> {
@@ -53,9 +169,9 @@ export class SynologyApiClient {
       },
       body: buildAuthBody(6),
     });
-    let json = res.json;
+    let json = asSynoResponse<LoginData>(res.json);
 
-    // 若旧版 DSM 不支持 version=6 (错误码 104)，自动降级为 version=3 重试
+    // Fallback to version=3 when older DSM returns error 104 (version not supported)
     if (json && !json.success && json.error?.code === 104) {
       res = await this.http({
         url,
@@ -65,21 +181,27 @@ export class SynologyApiClient {
         },
         body: buildAuthBody(3),
       });
-      json = res.json;
+      json = asSynoResponse<LoginData>(res.json);
     }
 
     if (!json) {
-      if (res.text && (res.text.includes('<!doctype') || res.text.includes('<html') || res.text.includes('<script'))) {
-        throw new Error(
-          `无法直连群晖 DSM API（当前节点 ${this.baseUrl} 返回了网页 HTML 而非 JSON 接口）。请确认 QuickConnect ID 是否正确，以及群晖「控制面板 -> 外部访问 -> QuickConnect」及中继服务是否已开启。`
+      if (
+        res.text &&
+        (res.text.includes('<!doctype') || res.text.includes('<html') || res.text.includes('<script'))
+      ) {
+        throw new SynologyApiError(
+          `Cannot reach Synology DSM API directly (${this.baseUrl} returned HTML instead of JSON). Please verify your QuickConnect ID and ensure QuickConnect relay is enabled in DSM.`
         );
       }
-      throw new Error(`Invalid response from server (Status: ${res.status})`);
+      throw new SynologyApiError(`Invalid response from server (Status: ${res.status})`);
     }
 
     if (!json.success || !json.data?.sid) {
-      const code = json?.error?.code || 'unknown';
-      throw new Error(`Authentication failed (Error code: ${code})`);
+      const code = json.error?.code;
+      throw new SynologyApiError(
+        `Authentication failed (Error code: ${code ?? 'unknown'})`,
+        typeof code === 'number' ? code : undefined
+      );
     }
 
     this.sid = json.data.sid;
@@ -88,7 +210,7 @@ export class SynologyApiClient {
 
   async logout(): Promise<void> {
     if (!this.sid) return;
-    const url = `${this.baseUrl}/webapi/auth.cgi?api=SYNO.API.Auth&version=6&method=logout&session=FileStation&_sid=${this.sid}`;
+    const url = `${this.baseUrl}/webapi/auth.cgi?api=SYNO.API.Auth&version=6&method=logout&session=FileStation&_sid=${encodeURIComponent(this.sid)}`;
     try {
       await this.http({ url, method: 'GET' });
     } finally {
@@ -101,12 +223,13 @@ export class SynologyApiClient {
     currentFolder?: string,
     depth = 0,
     visitedPaths: Set<string> = new Set<string>(),
-    relativeDir = ''
+    relativeDir = '',
+    shouldIgnore?: (relPath: string, isDir: boolean) => boolean
   ): Promise<RemoteFileItem[]> {
     const cleanRoot = remoteVaultRoot.replace(/\/+$/, '');
     const folderToQuery = currentFolder ? currentFolder.replace(/\/+$/, '') : cleanRoot;
 
-    // 防止符号链接成环或异常深层目录引发调用栈溢出
+    // Prevent infinite recursion on circular symlinks or extreme nesting
     if (depth > 30 || visitedPaths.has(folderToQuery)) {
       return [];
     }
@@ -114,22 +237,28 @@ export class SynologyApiClient {
 
     let offset = 0;
     const limit = 1000;
-    const allRawFiles: any[] = [];
+    const allRawFiles: SynoRawFileItem[] = [];
 
-    // 分页获取目录下所有条目（处理群晖默认单页限制）
+    // Fetch directory entries with pagination
     while (true) {
-      const url = `${this.baseUrl}/webapi/entry.cgi?api=SYNO.FileStation.List&version=2&method=list&folder_path=${encodeURIComponent(folderToQuery)}&offset=${offset}&limit=${limit}&additional=time,size,md5&_sid=${this.sid}`;
-      const res = await this.http({ url, method: 'GET' });
-      const json = res.json;
+      const pageData = await this.withSessionRetry(async () => {
+        const url = `${this.baseUrl}/webapi/entry.cgi?api=SYNO.FileStation.List&version=2&method=list&folder_path=${encodeURIComponent(folderToQuery)}&offset=${offset}&limit=${limit}&additional=time,size,md5&_sid=${encodeURIComponent(this.sid)}`;
+        const res = await this.http({ url, method: 'GET' });
+        const json = asSynoResponse<FileListData>(res.json);
 
-      if (!json || !json.success) {
-        const code = json?.error?.code || 'unknown';
-        throw new Error(`Failed to list files under ${folderToQuery} (Error code: ${code})`);
-      }
+        if (!json || !json.success) {
+          const code = json?.error?.code;
+          throw new SynologyApiError(
+            `Failed to list files under ${folderToQuery} (Error code: ${code ?? 'unknown'})`,
+            typeof code === 'number' ? code : undefined
+          );
+        }
+        return json.data;
+      });
 
-      const files: any[] = json.data?.files || [];
+      const files: SynoRawFileItem[] = pageData?.files || [];
       allRawFiles.push(...files);
-      const total = typeof json.data?.total === 'number' ? json.data.total : 0;
+      const total = typeof pageData?.total === 'number' ? pageData.total : 0;
 
       if (files.length === 0) {
         break;
@@ -148,12 +277,10 @@ export class SynologyApiClient {
 
     for (const f of allRawFiles) {
       const fullPath: string = f.path;
-      // 优先基于相对父目录与文件名拼接，彻底规避 /home 与 /homes 及大小写不一致问题
       let relPath = '';
       if (f.name) {
         relPath = relativeDir ? `${relativeDir}/${f.name}` : f.name;
       } else {
-        // 后备前缀截取（忽略大小写）
         if (fullPath.toLowerCase().startsWith(cleanRoot.toLowerCase())) {
           relPath = fullPath.slice(cleanRoot.length);
         } else {
@@ -161,18 +288,31 @@ export class SynologyApiClient {
         }
       }
       relPath = relPath.replace(/^\/+/, '');
+      const isdir = Boolean(f.isdir);
+
+      // Skip ignored files and directories before recursing into them (.git / #recycle / @eaDir / configDir)
+      if (shouldIgnore && shouldIgnore(relPath, isdir)) {
+        continue;
+      }
 
       results.push({
         path: relPath,
         fullRemotePath: fullPath,
-        isdir: Boolean(f.isdir),
+        isdir,
         mtime: f.additional?.time?.mtime ? f.additional.time.mtime * 1000 : 0,
         size: f.additional?.size || 0,
         md5: f.additional?.md5 || undefined,
       });
 
-      if (f.isdir) {
-        const subFiles = await this.listFiles(remoteVaultRoot, fullPath, depth + 1, visitedPaths, relPath);
+      if (isdir) {
+        const subFiles = await this.listFiles(
+          remoteVaultRoot,
+          fullPath,
+          depth + 1,
+          visitedPaths,
+          relPath,
+          shouldIgnore
+        );
         results = results.concat(subFiles);
       }
     }
@@ -180,111 +320,163 @@ export class SynologyApiClient {
     return results;
   }
 
-  async uploadFile(targetFolder: string, fileName: string, content: ArrayBuffer, mtimeMs?: number): Promise<void> {
-    const url = `${this.baseUrl}/webapi/entry.cgi?api=SYNO.FileStation.Upload&version=2&method=upload&_sid=${encodeURIComponent(this.sid)}`;
-    const boundary = '----SynoSyncFormBoundary' + Math.random().toString(36).substring(2);
-
-    // 对文件名进行安全性转义，防止破坏 multipart 边界
-    const safeFileName = fileName.replace(/[\r\n]/g, '').replace(/"/g, '\\"');
-
-    let mtimePart = '';
-    if (typeof mtimeMs === 'number' && mtimeMs > 0) {
-      // 群晖 FileStation Upload API 支持秒级或毫秒级时间戳
-      const sec = Math.floor(mtimeMs > 10000000000 ? mtimeMs / 1000 : mtimeMs);
-      mtimePart = `--${boundary}\r\nContent-Disposition: form-data; name="mtime"\r\n\r\n${sec}\r\n`;
-    }
-
-    // Build multipart body
-    const encoder = new TextEncoder();
-    const prefix = 
-      `--${boundary}\r\n` +
-      `Content-Disposition: form-data; name="api"\r\n\r\nSYNO.FileStation.Upload\r\n` +
-      `--${boundary}\r\n` +
-      `Content-Disposition: form-data; name="version"\r\n\r\n2\r\n` +
-      `--${boundary}\r\n` +
-      `Content-Disposition: form-data; name="method"\r\n\r\nupload\r\n` +
-      `--${boundary}\r\n` +
-      `Content-Disposition: form-data; name="_sid"\r\n\r\n${this.sid}\r\n` +
-      `--${boundary}\r\n` +
-      `Content-Disposition: form-data; name="path"\r\n\r\n${targetFolder}\r\n` +
-      `--${boundary}\r\n` +
-      `Content-Disposition: form-data; name="create_parents"\r\n\r\ntrue\r\n` +
-      `--${boundary}\r\n` +
-      `Content-Disposition: form-data; name="overwrite"\r\n\r\ntrue\r\n` +
-      mtimePart +
-      `--${boundary}\r\n` +
-      `Content-Disposition: form-data; name="file"; filename="${safeFileName}"\r\n` +
-      `Content-Type: application/octet-stream\r\n\r\n`;
-
-    const suffix = `\r\n--${boundary}--\r\n`;
-
-    const prefixBytes = encoder.encode(prefix);
-    const suffixBytes = encoder.encode(suffix);
-    const contentBytes = new Uint8Array(content);
-
-    const merged = new Uint8Array(prefixBytes.length + contentBytes.length + suffixBytes.length);
-    merged.set(prefixBytes, 0);
-    merged.set(contentBytes, prefixBytes.length);
-    merged.set(suffixBytes, prefixBytes.length + contentBytes.length);
-
-    const res = await this.http({
-      url,
-      method: 'POST',
-      headers: {
-        'Content-Type': `multipart/form-data; boundary=${boundary}`,
-      },
-      body: merged.buffer,
+  async getRemoteFileInfo(fullRemotePath: string): Promise<RemoteFileMeta | null> {
+    return await this.withSessionRetry(async () => {
+      const url = `${this.baseUrl}/webapi/entry.cgi?api=SYNO.FileStation.List&version=2&method=getinfo&path=${encodeURIComponent(fullRemotePath)}&additional=time,size,md5&_sid=${encodeURIComponent(this.sid)}`;
+      const res = await this.http({ url, method: 'GET' });
+      const json = asSynoResponse<FileListData>(res.json);
+      if (!json || !json.success) {
+        const code = json?.error?.code;
+        if (typeof code === 'number' && SESSION_EXPIRED_CODES.has(code)) {
+          throw new SynologyApiError(
+            `Session expired while reading info for ${fullRemotePath} (Error code: ${code})`,
+            code
+          );
+        }
+        return null;
+      }
+      const file = json.data?.files?.[0];
+      if (!file || file.code) return null;
+      return {
+        mtime: file.additional?.time?.mtime ? file.additional.time.mtime * 1000 : 0,
+        size: file.additional?.size ?? 0,
+        md5: file.additional?.md5 || undefined,
+      };
     });
+  }
 
-    const json = res.json;
-    if (!json || !json.success) {
-      const code = json?.error?.code || 'unknown';
-      throw new Error(`Upload failed for ${fileName} (Error code: ${code})`);
-    }
+  async uploadFile(
+    targetFolder: string,
+    fileName: string,
+    content: ArrayBuffer,
+    mtimeMs?: number
+  ): Promise<void> {
+    await this.withSessionRetry(async () => {
+      const url = `${this.baseUrl}/webapi/entry.cgi?api=SYNO.FileStation.Upload&version=2&method=upload&_sid=${encodeURIComponent(this.sid)}`;
+      const boundary = generateMultipartBoundary();
+      const safeFileName = fileName.replace(/[\r\n]/g, '').replace(/"/g, '\\"');
+
+      let mtimePart = '';
+      if (typeof mtimeMs === 'number' && Number.isFinite(mtimeMs) && mtimeMs > 0) {
+        // SYNO.FileStation.Upload v2 interprets mtime as Unix timestamp in milliseconds
+        const ms = Math.floor(mtimeMs < 1e11 ? mtimeMs * 1000 : mtimeMs);
+        mtimePart = `--${boundary}\r\nContent-Disposition: form-data; name="mtime"\r\n\r\n${ms}\r\n`;
+      }
+
+      const encoder = new TextEncoder();
+      const prefix =
+        `--${boundary}\r\n` +
+        `Content-Disposition: form-data; name="api"\r\n\r\nSYNO.FileStation.Upload\r\n` +
+        `--${boundary}\r\n` +
+        `Content-Disposition: form-data; name="version"\r\n\r\n2\r\n` +
+        `--${boundary}\r\n` +
+        `Content-Disposition: form-data; name="method"\r\n\r\nupload\r\n` +
+        `--${boundary}\r\n` +
+        `Content-Disposition: form-data; name="_sid"\r\n\r\n${this.sid}\r\n` +
+        `--${boundary}\r\n` +
+        `Content-Disposition: form-data; name="path"\r\n\r\n${targetFolder}\r\n` +
+        `--${boundary}\r\n` +
+        `Content-Disposition: form-data; name="create_parents"\r\n\r\ntrue\r\n` +
+        `--${boundary}\r\n` +
+        `Content-Disposition: form-data; name="overwrite"\r\n\r\ntrue\r\n` +
+        mtimePart +
+        `--${boundary}\r\n` +
+        `Content-Disposition: form-data; name="file"; filename="${safeFileName}"\r\n` +
+        `Content-Type: application/octet-stream\r\n\r\n`;
+
+      const suffix = `\r\n--${boundary}--\r\n`;
+
+      const prefixBytes = encoder.encode(prefix);
+      const suffixBytes = encoder.encode(suffix);
+      const contentBytes = new Uint8Array(content);
+
+      const merged = new Uint8Array(
+        prefixBytes.length + contentBytes.length + suffixBytes.length
+      );
+      merged.set(prefixBytes, 0);
+      merged.set(contentBytes, prefixBytes.length);
+      merged.set(suffixBytes, prefixBytes.length + contentBytes.length);
+
+      const res = await this.http({
+        url,
+        method: 'POST',
+        headers: {
+          'Content-Type': `multipart/form-data; boundary=${boundary}`,
+        },
+        body: merged.buffer,
+      });
+
+      const json = asSynoResponse(res.json);
+      if (!json || !json.success) {
+        const code = json?.error?.code;
+        throw new SynologyApiError(
+          `Upload failed for ${fileName} (Error code: ${code ?? 'unknown'})`,
+          typeof code === 'number' ? code : undefined
+        );
+      }
+    });
   }
 
   async downloadFile(fullRemotePath: string): Promise<ArrayBuffer> {
-    let url = `${this.baseUrl}/webapi/entry.cgi?api=SYNO.FileStation.Download&version=2&method=download&path=${encodeURIComponent(fullRemotePath)}&mode=open&_sid=${this.sid}`;
-    let redirectCount = 0;
-    const maxRedirects = 5;
+    return await this.withSessionRetry(async () => {
+      let url = `${this.baseUrl}/webapi/entry.cgi?api=SYNO.FileStation.Download&version=2&method=download&path=${encodeURIComponent(fullRemotePath)}&mode=open&_sid=${encodeURIComponent(this.sid)}`;
+      let redirectCount = 0;
+      const maxRedirects = 5;
 
-    while (redirectCount < maxRedirects) {
-      const res = await this.http({ url, method: 'GET' });
-      if (res.json && res.json.success === false) {
-        const code = res.json?.error?.code || 'unknown';
-        throw new Error(`Failed to download ${fullRemotePath} (Error code: ${code})`);
-      }
-
-      // 处理 HTTP 301 / 302 / 307 / 308 重定向（群晖 FileStation 下载文件流跳转）
-      if (res.status === 301 || res.status === 302 || res.status === 307 || res.status === 308) {
-        const location = res.headers?.['location'] || res.headers?.['Location'];
-        if (location) {
-          redirectCount++;
-          if (location.startsWith('http://') || location.startsWith('https://')) {
-            url = location;
-          } else {
-            url = `${this.baseUrl}${location.startsWith('/') ? '' : '/'}${location}`;
-          }
-          continue;
+      while (redirectCount < maxRedirects) {
+        const res = await this.http({ url, method: 'GET' });
+        const json = asSynoResponse(res.json);
+        if (json && json.success === false) {
+          const code = json.error?.code;
+          throw new SynologyApiError(
+            `Failed to download ${fullRemotePath} (Error code: ${code ?? 'unknown'})`,
+            typeof code === 'number' ? code : undefined
+          );
         }
+
+        if (res.status === 301 || res.status === 302 || res.status === 307 || res.status === 308) {
+          const location = res.headers?.['location'] || res.headers?.['Location'];
+          if (location) {
+            redirectCount++;
+            if (location.startsWith('http://') || location.startsWith('https://')) {
+              url = location;
+            } else {
+              url = `${this.baseUrl}${location.startsWith('/') ? '' : '/'}${location}`;
+            }
+            continue;
+          }
+        }
+
+        if (res.status !== 200) {
+          throw new SynologyApiError(
+            `Failed to download ${fullRemotePath} (Status: ${res.status})`
+          );
+        }
+        return res.arrayBuffer || new ArrayBuffer(0);
       }
 
-      if (res.status !== 200) {
-        throw new Error(`Failed to download ${fullRemotePath} (Status: ${res.status})`);
-      }
-      return res.arrayBuffer || new ArrayBuffer(0);
-    }
-
-    throw new Error(`Too many redirects while downloading ${fullRemotePath}`);
+      throw new SynologyApiError(
+        `Too many redirects while downloading ${fullRemotePath}`
+      );
+    });
   }
 
   async deleteFile(fullRemotePath: string): Promise<void> {
-    const url = `${this.baseUrl}/webapi/entry.cgi?api=SYNO.FileStation.Delete&version=2&method=delete&path=${encodeURIComponent(fullRemotePath)}&_sid=${this.sid}`;
-    const res = await this.http({ url, method: 'GET' });
-    const json = res.json;
-    if (!json || !json.success) {
-      const code = json?.error?.code || 'unknown';
-      throw new Error(`Failed to delete ${fullRemotePath} (Error code: ${code})`);
-    }
+    await this.withSessionRetry(async () => {
+      const url = `${this.baseUrl}/webapi/entry.cgi?api=SYNO.FileStation.Delete&version=2&method=delete&path=${encodeURIComponent(fullRemotePath)}&_sid=${encodeURIComponent(this.sid)}`;
+      const res = await this.http({ url, method: 'GET' });
+      const json = asSynoResponse(res.json);
+      if (!json || !json.success) {
+        const code = json?.error?.code;
+        // 408: No such file or directory — treat as idempotent success when already deleted remotely
+        if (code === 408) {
+          return;
+        }
+        throw new SynologyApiError(
+          `Failed to delete ${fullRemotePath} (Error code: ${code ?? 'unknown'})`,
+          typeof code === 'number' ? code : undefined
+        );
+      }
+    });
   }
 }

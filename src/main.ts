@@ -1,18 +1,55 @@
-import { Plugin, Notice, requestUrl, RequestUrlParam, TFile, normalizePath } from 'obsidian';
-import { SynoSyncSettings, DEFAULT_SETTINGS, LocalFileItem, SyncIndex } from './types';
+import {
+  Plugin,
+  Notice,
+  requestUrl,
+  RequestUrlParam,
+  TFile,
+  normalizePath,
+} from 'obsidian';
+import {
+  SynoSyncSettings,
+  DEFAULT_SETTINGS,
+  LocalFileItem,
+  SyncIndex,
+  RemoteFileItem,
+} from './types';
 import { SynologySyncSettingTab } from './settings/settings-tab';
-import { QuickConnectResolver } from './syno/qc-resolver';
-import { SynologyApiClient, HttpRequester } from './syno/api-client';
-import { computeDiff } from './sync/diff-engine';
+import { QuickConnectResolver, ServRequestItem } from './syno/qc-resolver';
+import {
+  SynologyApiClient,
+  HttpRequester,
+  isSessionExpiredError,
+} from './syno/api-client';
+import {
+  computeDiff,
+  isIgnored,
+  normalizeRemoteScope,
+  resolveSyncIndexForScope,
+} from './sync/diff-engine';
 import { SyncManager, VaultAdapter } from './sync/sync-manager';
+import { msg } from './i18n';
+
+interface PersistedPluginData {
+  settings?: Partial<SynoSyncSettings>;
+  syncIndex?: SyncIndex;
+  syncIndexScope?: string;
+}
 
 export default class SynologySyncPlugin extends Plugin {
-  settings: SynoSyncSettings = DEFAULT_SETTINGS;
+  settings: SynoSyncSettings = this.cloneDefaultSettings();
   syncIndex: SyncIndex = {};
+  private syncIndexScope: string = '';
   private statusBarEl!: HTMLElement;
   private isSyncing: boolean = false;
   private syncIntervalId: number | null = null;
   private activeClient: SynologyApiClient | null = null;
+
+  private cloneDefaultSettings(): SynoSyncSettings {
+    return {
+      ...DEFAULT_SETTINGS,
+      ignorePatterns: [...DEFAULT_SETTINGS.ignorePatterns],
+    };
+  }
 
   async onload() {
     await this.loadSettings();
@@ -32,7 +69,7 @@ export default class SynologySyncPlugin extends Plugin {
     // 4. Register Sync Command
     this.addCommand({
       id: 'sync-now',
-      name: 'Sync Now',
+      name: 'Sync now',
       callback: async () => {
         await this.runSync();
       },
@@ -41,15 +78,15 @@ export default class SynologySyncPlugin extends Plugin {
     // 5. Register Test Connection Command
     this.addCommand({
       id: 'test-connection',
-      name: 'Test Connection',
+      name: 'Test connection',
       callback: async () => {
         try {
-          new Notice('Testing connection to Synology NAS...');
+          new Notice(msg('Testing connection to Synology NAS...', '正在测试群晖 NAS 连接...'));
           await this.testConnection();
-          new Notice('✓ Successfully connected to Synology NAS!');
+          new Notice(msg('✓ Successfully connected to Synology NAS!', '✓ 群晖 NAS 连接成功！'));
         } catch (e: unknown) {
-          const msg = e instanceof Error ? e.message : String(e);
-          new Notice(`✗ Connection failed: ${msg}`);
+          const errMsg = e instanceof Error ? e.message : String(e);
+          new Notice(msg(`✗ Connection failed: ${errMsg}`, `✗ 连接失败：${errMsg}`));
         }
       },
     });
@@ -78,20 +115,48 @@ export default class SynologySyncPlugin extends Plugin {
   }
 
   async loadSettings() {
-    const data = await this.loadData();
-    if (data) {
-      this.settings = Object.assign({}, DEFAULT_SETTINGS, data.settings || data);
-      this.syncIndex = data.syncIndex || {};
+    const rawData = (await this.loadData()) as (PersistedPluginData & Partial<SynoSyncSettings>) | null;
+    if (rawData) {
+      const rawSettings: Partial<SynoSyncSettings> =
+        rawData.settings && typeof rawData.settings === 'object'
+          ? rawData.settings
+          : rawData;
+
+      this.settings = {
+        ...this.cloneDefaultSettings(),
+        ...rawSettings,
+        ignorePatterns: Array.isArray(rawSettings.ignorePatterns)
+          ? [...rawSettings.ignorePatterns]
+          : [...DEFAULT_SETTINGS.ignorePatterns],
+      };
+
+      const resolved = resolveSyncIndexForScope(
+        rawData.syncIndex,
+        rawData.syncIndexScope,
+        this.settings.remotePath
+      );
+      this.syncIndex = resolved.syncIndex;
+      this.syncIndexScope = resolved.scope;
     } else {
-      this.settings = Object.assign({}, DEFAULT_SETTINGS);
+      this.settings = this.cloneDefaultSettings();
       this.syncIndex = {};
+      this.syncIndexScope = normalizeRemoteScope(this.settings.remotePath);
     }
   }
 
   async saveSettings() {
+    const resolved = resolveSyncIndexForScope(
+      this.syncIndex,
+      this.syncIndexScope,
+      this.settings.remotePath
+    );
+    this.syncIndex = resolved.syncIndex;
+    this.syncIndexScope = resolved.scope;
+
     await this.saveData({
       settings: this.settings,
       syncIndex: this.syncIndex,
+      syncIndexScope: resolved.scope,
     });
   }
 
@@ -108,13 +173,18 @@ export default class SynologySyncPlugin extends Plugin {
       this.syncIntervalId = null;
     }
     if (this.settings.syncIntervalMinutes > 0) {
-      this.syncIntervalId = window.setInterval(() => {
-        this.runSync().catch(console.error);
-      }, this.settings.syncIntervalMinutes * 60 * 1000);
+      this.syncIntervalId = this.registerInterval(
+        window.setInterval(() => {
+          this.runSync().catch(console.error);
+        }, this.settings.syncIntervalMinutes * 60 * 1000)
+      );
     }
   }
 
-  private setStatusBar(state: 'idle' | 'syncing' | 'error' | 'offline' | 'partial-error', text?: string) {
+  private setStatusBar(
+    state: 'idle' | 'syncing' | 'error' | 'offline' | 'partial-error',
+    text?: string
+  ) {
     if (!this.statusBarEl) return;
     if (state === 'idle') {
       this.statusBarEl.setText(text ? `✓ Syno: ${text}` : '✓ Syno: Idle');
@@ -129,10 +199,10 @@ export default class SynologySyncPlugin extends Plugin {
     }
   }
 
-  private parseJsonResponse(res: { text?: string; json?: any }): any {
+  private parseJsonResponse(res: { text?: string; json?: unknown }): unknown {
     if (typeof res.text === 'string' && res.text.trim()) {
       try {
-        return JSON.parse(res.text.trim());
+        return JSON.parse(res.text.trim()) as unknown;
       } catch {
         // Response is binary or plain text (e.g. Markdown note), not JSON
         return undefined;
@@ -146,10 +216,10 @@ export default class SynologySyncPlugin extends Plugin {
   }
 
   private createResolver(): QuickConnectResolver {
-    const pingFn = async (url: string) => {
+    const pingFn = async (url: string, timeoutMs: number = 2000): Promise<boolean> => {
       let timeoutHandle: number | null = null;
       const timeoutPromise = new Promise<boolean>((resolve) => {
-        timeoutHandle = window.setTimeout(() => resolve(false), 2000);
+        timeoutHandle = window.setTimeout(() => resolve(false), timeoutMs);
       });
 
       const pingPromise = (async () => {
@@ -159,7 +229,7 @@ export default class SynologySyncPlugin extends Plugin {
             method: 'GET',
             throw: false,
           });
-          const data = this.parseJsonResponse(res);
+          const data = this.parseJsonResponse(res) as { success?: boolean } | undefined;
           if (data && data.success === true) return true;
 
           if (res.status === 200 || res.status === 404 || res.status === 302) {
@@ -168,7 +238,7 @@ export default class SynologySyncPlugin extends Plugin {
               method: 'GET',
               throw: false,
             });
-            const fbData = this.parseJsonResponse(fallback);
+            const fbData = this.parseJsonResponse(fallback) as { success?: boolean } | undefined;
             return Boolean(fbData && fbData.success === true);
           }
           return false;
@@ -183,7 +253,7 @@ export default class SynologySyncPlugin extends Plugin {
       return Promise.race([pingPromise, timeoutPromise]);
     };
 
-    const qcFetcher = async (url: string, body: any) => {
+    const qcFetcher = async (url: string, body: ServRequestItem[]): Promise<unknown> => {
       try {
         const res = await requestUrl({
           url,
@@ -207,7 +277,7 @@ export default class SynologySyncPlugin extends Plugin {
         url: options.url,
         method: options.method || 'GET',
         headers: options.headers,
-        body: options.body as any,
+        body: options.body,
         throw: false,
       };
       const res = await requestUrl(param);
@@ -231,7 +301,11 @@ export default class SynologySyncPlugin extends Plugin {
         }
         throw new Error(`File not found: ${path}`);
       },
-      writeBinaryAtomic: async (path: string, content: ArrayBuffer) => {
+      writeBinaryAtomic: async (
+        path: string,
+        content: ArrayBuffer,
+        mtime?: number
+      ): Promise<number> => {
         const norm = normalizePath(path);
         const slashIdx = norm.lastIndexOf('/');
         if (slashIdx !== -1) {
@@ -244,31 +318,42 @@ export default class SynologySyncPlugin extends Plugin {
               try {
                 await this.app.vault.createFolder(current);
               } catch {
-                // Ignore if already created
+                // Ignore if already created concurrently
               }
             }
           }
         }
-        const file = this.app.vault.getAbstractFileByPath(norm);
-        if (file instanceof TFile) {
-          await this.app.vault.modifyBinary(file, content);
+
+        const writeOpts =
+          typeof mtime === 'number' && Number.isFinite(mtime) && mtime > 0
+            ? { mtime }
+            : undefined;
+        const existing = this.app.vault.getAbstractFileByPath(norm);
+        let targetFile: TFile;
+        if (existing instanceof TFile) {
+          await this.app.vault.modifyBinary(existing, content, writeOpts);
+          targetFile = existing;
         } else {
-          await this.app.vault.createBinary(norm, content);
+          targetFile = await this.app.vault.createBinary(norm, content, writeOpts);
         }
+
+        // Read back the actual mtime written to disk (guards against OS/mobile FS ignoring DataWriteOptions.mtime)
+        const stat = await this.app.vault.adapter.stat(norm);
+        return stat?.mtime ?? targetFile.stat.mtime ?? Date.now();
       },
       deleteFile: async (path: string) => {
         const file = this.app.vault.getAbstractFileByPath(normalizePath(path));
         if (file instanceof TFile) {
-          // 移动到回收站，尊重用户在 Obsidian 设置中的删除偏好
+          // Move to trash, honoring Obsidian user deletion preferences
           await this.app.fileManager.trashFile(file);
         }
       },
     };
   }
 
-  private async getLocalFiles(): Promise<LocalFileItem[]> {
+  private getLocalFiles(): LocalFileItem[] {
     const files = this.app.vault.getFiles();
-    return files.map(f => ({
+    return files.map((f) => ({
       path: f.path,
       mtime: f.stat.mtime,
       size: f.stat.size,
@@ -283,8 +368,14 @@ export default class SynologySyncPlugin extends Plugin {
     const http = this.getHttpRequester();
     const resolver = this.createResolver();
 
-    const baseUrl = await resolver.resolveBaseUrl(this.settings.quickConnectId, this.settings.lanAddress);
+    const baseUrl = await resolver.resolveBaseUrl(
+      this.settings.quickConnectId,
+      this.settings.lanAddress
+    );
     const client = new SynologyApiClient(baseUrl, http);
+    client.setOnSessionExpired(() =>
+      client.login(this.settings.account, this.settings.password)
+    );
     await client.login(this.settings.account, this.settings.password);
 
     this.activeClient = client;
@@ -293,20 +384,33 @@ export default class SynologySyncPlugin extends Plugin {
 
   async testConnection(): Promise<void> {
     if (!this.settings.quickConnectId && !this.settings.lanAddress) {
-      throw new Error('请先在插件设置中填写 QuickConnect ID 或局域网地址。');
+      throw new Error(
+        msg(
+          'Please configure a QuickConnect ID or LAN address in settings.',
+          '请先在插件设置中填写 QuickConnect ID 或局域网地址。'
+        )
+      );
     }
     if (!this.settings.account || !this.settings.password) {
-      throw new Error('请先在插件设置中填写群晖 DSM 账号和密码。');
+      throw new Error(
+        msg(
+          'Please configure your Synology DSM account and password in settings.',
+          '请先在插件设置中填写群晖 DSM 账号和密码。'
+        )
+      );
     }
 
     const http = this.getHttpRequester();
     const resolver = this.createResolver();
 
-    const baseUrl = await resolver.resolveBaseUrl(this.settings.quickConnectId, this.settings.lanAddress);
+    const baseUrl = await resolver.resolveBaseUrl(
+      this.settings.quickConnectId,
+      this.settings.lanAddress
+    );
     const client = new SynologyApiClient(baseUrl, http);
     await client.login(this.settings.account, this.settings.password);
     try {
-      // login successful
+      // Login successful
     } finally {
       await client.logout().catch(console.error);
     }
@@ -314,21 +418,54 @@ export default class SynologySyncPlugin extends Plugin {
 
   async runSync(): Promise<void> {
     if (this.isSyncing) {
-      new Notice('Sync already in progress');
+      new Notice(msg('Sync is already in progress.', '同步正在进行中，请稍候。'));
       return;
     }
 
     if (!this.settings.quickConnectId && !this.settings.lanAddress) {
-      new Notice('请先在设置中填写 QuickConnect ID 或局域网地址。');
+      new Notice(
+        msg(
+          'Please configure a QuickConnect ID or LAN address in settings.',
+          '请先在设置中填写 QuickConnect ID 或局域网地址。'
+        )
+      );
       return;
     }
     if (!this.settings.account || !this.settings.password) {
-      new Notice('请先在设置中填写群晖 DSM 账号和密码。');
+      new Notice(
+        msg(
+          'Please configure your Synology DSM account and password in settings.',
+          '请先在设置中填写群晖 DSM 账号和密码。'
+        )
+      );
       return;
     }
     if (!this.settings.remotePath) {
-      new Notice('请先在设置中配置群晖远端目录路径。');
+      new Notice(
+        msg(
+          'Please configure the remote folder path on your Synology NAS.',
+          '请先在设置中配置群晖远端目录路径。'
+        )
+      );
       return;
+    }
+
+    const scopeCheck = resolveSyncIndexForScope(
+      this.syncIndex,
+      this.syncIndexScope,
+      this.settings.remotePath
+    );
+    if (scopeCheck.reset) {
+      this.syncIndex = scopeCheck.syncIndex;
+      this.syncIndexScope = scopeCheck.scope;
+      new Notice(
+        msg(
+          'Remote path changed; sync baseline index reset safely.',
+          '检测到远端目录变更，已安全重置同步基准索引。'
+        )
+      );
+    } else if (!this.syncIndexScope) {
+      this.syncIndexScope = scopeCheck.scope;
     }
 
     this.isSyncing = true;
@@ -336,40 +473,67 @@ export default class SynologySyncPlugin extends Plugin {
 
     try {
       let client = await this.getAuthenticatedClient();
+      const effectiveIgnore = [
+        ...(this.settings.ignorePatterns || []),
+        `${this.app.vault.configDir}/**`,
+      ];
+      const shouldIgnoreRemote = (relPath: string) => isIgnored(relPath, effectiveIgnore);
 
-      let remoteFiles;
+      let remoteFiles: RemoteFileItem[];
       try {
-        remoteFiles = await client.listFiles(this.settings.remotePath);
+        remoteFiles = await client.listFiles(
+          this.settings.remotePath,
+          undefined,
+          0,
+          new Set<string>(),
+          '',
+          shouldIgnoreRemote
+        );
       } catch (err: unknown) {
-        // 若会话超时失效 (DSM error 105, 106, 107, 119)，清除缓存并重新登录一次
-        const errMsg = err instanceof Error ? err.message : String(err);
-        const isSessionExpired =
-          errMsg.includes('105') || errMsg.includes('106') || errMsg.includes('107') || errMsg.includes('119');
-        if (isSessionExpired) {
+        // Fallback: if session still fails with expired code (105/106/107/119), rebuild client and retry once
+        if (isSessionExpiredError(err)) {
           this.activeClient = null;
           client = await this.getAuthenticatedClient();
-          remoteFiles = await client.listFiles(this.settings.remotePath);
+          remoteFiles = await client.listFiles(
+            this.settings.remotePath,
+            undefined,
+            0,
+            new Set<string>(),
+            '',
+            shouldIgnoreRemote
+          );
         } else {
           throw err;
         }
       }
 
       // 1. Fetch local files
-      const localFiles = await this.getLocalFiles();
+      const localFiles = this.getLocalFiles();
 
-      // 2. Compute 3-way diff (dynamically include vault configDir to protect settings)
-      const effectiveIgnore = [
-        ...(this.settings.ignorePatterns || []),
-        `${this.app.vault.configDir}/**`,
-      ];
+      // 2. Compute 3-way diff
       const diff = computeDiff(localFiles, remoteFiles, effectiveIgnore, this.syncIndex);
 
       // 3. Execute sync
-      const manager = new SyncManager(client, this.getVaultAdapter(), this.settings.remotePath, this.syncIndex);
+      const manager = new SyncManager(
+        client,
+        this.getVaultAdapter(),
+        this.settings.remotePath,
+        this.syncIndex
+      );
       const report = await manager.executeSync(diff);
 
-      // 4. Update and persist syncIndex
+      // 4. Clean zombie index entries (deleted on both sides) & persist syncIndex
       if (report.updatedIndex) {
+        const activePaths = new Set<string>([
+          ...localFiles.map((f) => f.path),
+          ...remoteFiles.filter((f) => !f.isdir).map((f) => f.path),
+          ...report.errors.map((e) => e.path),
+        ]);
+        for (const key of Object.keys(report.updatedIndex)) {
+          if (!activePaths.has(key)) {
+            delete report.updatedIndex[key];
+          }
+        }
         this.syncIndex = report.updatedIndex;
         await this.saveSettings();
       }
@@ -378,22 +542,28 @@ export default class SynologySyncPlugin extends Plugin {
         this.setStatusBar('partial-error');
         const firstErr = report.errors[0] ? ` (${report.errors[0].error})` : '';
         new Notice(
-          `Sync finished with errors: ↑${report.uploadedCount} ↓${report.downloadedCount} ⚡${report.conflictCount} 🗑️${report.deletedRemoteCount + report.deletedLocalCount} ❌${report.errors.length} failed.${firstErr}`,
+          msg(
+            `Sync finished with errors: ↑${report.uploadedCount} ↓${report.downloadedCount} ⚡${report.conflictCount} 🗑️${report.deletedRemoteCount + report.deletedLocalCount} ❌${report.errors.length} failed.${firstErr}`,
+            `同步完成（部分失败）：↑${report.uploadedCount} ↓${report.downloadedCount} ⚡${report.conflictCount} 🗑️${report.deletedRemoteCount + report.deletedLocalCount} ❌${report.errors.length} 项失败。${firstErr}`
+          ),
           10000
         );
         console.warn('[SynologySync] Sync completed with errors:', report.errors);
       } else {
         this.setStatusBar('idle', 'Synced');
         new Notice(
-          `Sync Done: ↑${report.uploadedCount} ↓${report.downloadedCount} ⚡${report.conflictCount} 🗑️${report.deletedRemoteCount + report.deletedLocalCount}`
+          msg(
+            `Sync done: ↑${report.uploadedCount} ↓${report.downloadedCount} ⚡${report.conflictCount} 🗑️${report.deletedRemoteCount + report.deletedLocalCount}`,
+            `同步完成：↑${report.uploadedCount} ↓${report.downloadedCount} ⚡${report.conflictCount} 🗑️${report.deletedRemoteCount + report.deletedLocalCount}`
+          )
         );
       }
     } catch (e: unknown) {
       this.setStatusBar('error');
-      const msg = e instanceof Error ? e.message : String(e);
-      new Notice(`Sync Failed: ${msg}`);
+      const errMsg = e instanceof Error ? e.message : String(e);
+      new Notice(msg(`Sync failed: ${errMsg}`, `同步失败：${errMsg}`));
       console.error('[SynologySync]', e);
-      // 若是网络不可达或关键错误，重置缓存以便下次重新探活
+      // Reset cached client so next sync re-probes network route
       this.activeClient = null;
     } finally {
       this.isSyncing = false;

@@ -1,9 +1,13 @@
-import { DiffResult, SyncIndex } from '../types';
+import { DiffResult, SyncActionItem, SyncIndex } from '../types';
 import { SynologyApiClient } from '../syno/api-client';
 
 export interface VaultAdapter {
   readBinary(path: string): Promise<ArrayBuffer>;
-  writeBinaryAtomic(path: string, content: ArrayBuffer): Promise<void>;
+  /**
+   * Write binary content while attempting to preserve desired mtime,
+   * and return the actual local file mtime (ms) recorded by the filesystem.
+   */
+  writeBinaryAtomic(path: string, content: ArrayBuffer, mtime?: number): Promise<number>;
   deleteFile(path: string): Promise<void>;
 }
 
@@ -18,8 +22,17 @@ export interface SyncReport {
 }
 
 const CONCURRENCY_LIMIT = 3;
+const LARGE_FILE_THRESHOLD_BYTES = 10 * 1024 * 1024; // 10 MB
 
-async function runConcurrent<T>(items: T[], limit: number, fn: (item: T) => Promise<void>): Promise<void> {
+function formatError(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
+
+async function runConcurrent<T>(
+  items: T[],
+  limit: number,
+  fn: (item: T) => Promise<void>
+): Promise<void> {
   if (items.length === 0) return;
   const queue = [...items];
   const workers = Array.from({ length: Math.min(limit, items.length) }, async () => {
@@ -40,7 +53,12 @@ export class SyncManager {
   private currentIndex: SyncIndex;
   private isRunning: boolean = false;
 
-  constructor(client: SynologyApiClient, vault: VaultAdapter, remoteRoot: string, currentIndex?: SyncIndex) {
+  constructor(
+    client: SynologyApiClient,
+    vault: VaultAdapter,
+    remoteRoot: string,
+    currentIndex?: SyncIndex
+  ) {
     this.client = client;
     this.vault = vault;
     this.remoteRoot = remoteRoot.replace(/\/+$/, '');
@@ -66,99 +84,163 @@ export class SyncManager {
     };
 
     try {
-      // 1. Process Uploads (受控并发池 CONCURRENCY = 3)
+      // 1. Process Uploads (concurrency 3 for normal files, sequential 1 for >10MB files to reduce mobile memory pressure)
       const uploads = diff.uploads || [];
-      await runConcurrent(uploads, CONCURRENCY_LIMIT, async (item) => {
+      const uploadOne = async (item: SyncActionItem) => {
         try {
           const content = await this.vault.readBinary(item.path);
           const slashIdx = item.path.lastIndexOf('/');
-          const folder = slashIdx !== -1 ? `${this.remoteRoot}/${item.path.substring(0, slashIdx)}` : this.remoteRoot;
-          const fileName = slashIdx !== -1 ? item.path.substring(slashIdx + 1) : item.path;
+          const folder =
+            slashIdx !== -1
+              ? `${this.remoteRoot}/${item.path.substring(0, slashIdx)}`
+              : this.remoteRoot;
+          const fileName =
+            slashIdx !== -1 ? item.path.substring(slashIdx + 1) : item.path;
 
-          if (item.local?.mtime !== undefined) {
-            await this.client.uploadFile(folder, fileName, content, item.local.mtime);
+          const explicitLocalMtime = item.local?.mtime;
+          if (explicitLocalMtime !== undefined) {
+            await this.client.uploadFile(folder, fileName, content, explicitLocalMtime);
           } else {
             await this.client.uploadFile(folder, fileName, content);
           }
           report.uploadedCount++;
 
-          const mtime = item.local?.mtime || Date.now();
-          updatedIndex[item.path] = {
-            localMtime: mtime,
-            remoteMtime: mtime,
-            size: content.byteLength,
-            md5: item.local?.md5,
-          };
-        } catch (e: any) {
-          report.errors.push({ path: item.path, error: e.message || String(e) });
-        }
-      });
+          const localMtime = explicitLocalMtime || Date.now();
+          const fullRemotePath = `${folder}/${fileName}`;
+          const remoteInfo =
+            typeof this.client.getRemoteFileInfo === 'function'
+              ? await this.client.getRemoteFileInfo(fullRemotePath).catch(() => null)
+              : null;
 
-      // 2. Process Downloads (受控并发池 CONCURRENCY = 3)
+          updatedIndex[item.path] = {
+            localMtime,
+            remoteMtime: remoteInfo?.mtime || localMtime,
+            size: content.byteLength,
+            md5: remoteInfo?.md5 || item.local?.md5,
+          };
+        } catch (e: unknown) {
+          report.errors.push({ path: item.path, error: formatError(e) });
+        }
+      };
+
+      const normalUploads = uploads.filter(
+        (item) => (item.local?.size ?? 0) <= LARGE_FILE_THRESHOLD_BYTES
+      );
+      const largeUploads = uploads.filter(
+        (item) => (item.local?.size ?? 0) > LARGE_FILE_THRESHOLD_BYTES
+      );
+      await runConcurrent(normalUploads, CONCURRENCY_LIMIT, uploadOne);
+      await runConcurrent(largeUploads, 1, uploadOne);
+
+      // 2. Process Downloads (concurrency 3 for normal files, sequential 1 for >10MB files)
       const downloads = diff.downloads || [];
-      await runConcurrent(downloads, CONCURRENCY_LIMIT, async (item) => {
+      const downloadOne = async (item: SyncActionItem) => {
         if (!item.remote) return;
         try {
           const content = await this.client.downloadFile(item.remote.fullRemotePath);
-          await this.vault.writeBinaryAtomic(item.path, content);
+          const writtenMtime = await this.vault.writeBinaryAtomic(
+            item.path,
+            content,
+            item.remote.mtime
+          );
           report.downloadedCount++;
 
+          const actualLocalMtime =
+            typeof writtenMtime === 'number' && Number.isFinite(writtenMtime) && writtenMtime > 0
+              ? writtenMtime
+              : Date.now();
+
           updatedIndex[item.path] = {
-            localMtime: item.remote.mtime,
+            localMtime: actualLocalMtime,
             remoteMtime: item.remote.mtime,
             size: content.byteLength,
             md5: item.remote.md5,
           };
-        } catch (e: any) {
-          report.errors.push({ path: item.path, error: e.message || String(e) });
+        } catch (e: unknown) {
+          report.errors.push({ path: item.path, error: formatError(e) });
         }
-      });
+      };
 
-      // 3. Process Conflicts (安全副本，不覆盖)
+      const normalDownloads = downloads.filter(
+        (item) => (item.remote?.size ?? 0) <= LARGE_FILE_THRESHOLD_BYTES
+      );
+      const largeDownloads = downloads.filter(
+        (item) => (item.remote?.size ?? 0) > LARGE_FILE_THRESHOLD_BYTES
+      );
+      await runConcurrent(normalDownloads, CONCURRENCY_LIMIT, downloadOne);
+      await runConcurrent(largeDownloads, 1, downloadOne);
+
+      // 3. Process Conflicts (save safe remote conflict copy, then converge with local copy & update baseline)
       const conflicts = diff.conflicts || [];
       for (const item of conflicts) {
         if (!item.remote) continue;
         try {
-          const content = await this.client.downloadFile(item.remote.fullRemotePath);
+          const remoteContent = await this.client.downloadFile(item.remote.fullRemotePath);
           const timestamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
           const slashIdx = item.path.lastIndexOf('/');
           const dir = slashIdx !== -1 ? item.path.substring(0, slashIdx + 1) : '';
-          const fileName = slashIdx !== -1 ? item.path.substring(slashIdx + 1) : item.path;
+          const fileName =
+            slashIdx !== -1 ? item.path.substring(slashIdx + 1) : item.path;
 
           const extIdx = fileName.lastIndexOf('.');
-          const baseName = extIdx > 0 ? fileName.substring(0, extIdx) : fileName;
+          const rawBaseName = extIdx > 0 ? fileName.substring(0, extIdx) : fileName;
           const ext = extIdx > 0 ? fileName.substring(extIdx) : '';
+          const baseName = rawBaseName.replace(/ \(conflict-syno-[^)]+\)$/, '');
           const conflictPath = `${dir}${baseName} (conflict-syno-${timestamp})${ext}`;
 
-          await this.vault.writeBinaryAtomic(conflictPath, content);
+          await this.vault.writeBinaryAtomic(conflictPath, remoteContent, item.remote.mtime);
+
+          if (item.local) {
+            const localContent = await this.vault.readBinary(item.path);
+            const folder =
+              slashIdx !== -1
+                ? `${this.remoteRoot}/${item.path.substring(0, slashIdx)}`
+                : this.remoteRoot;
+            const localMtime = item.local.mtime || Date.now();
+            await this.client.uploadFile(folder, fileName, localContent, localMtime);
+
+            const remoteInfo =
+              typeof this.client.getRemoteFileInfo === 'function'
+                ? await this.client.getRemoteFileInfo(`${folder}/${fileName}`).catch(() => null)
+                : null;
+
+            updatedIndex[item.path] = {
+              localMtime,
+              remoteMtime: remoteInfo?.mtime || localMtime,
+              size: localContent.byteLength,
+              md5: remoteInfo?.md5 || item.local.md5,
+            };
+          }
+
           report.conflictCount++;
-        } catch (e: any) {
-          report.errors.push({ path: item.path, error: e.message || String(e) });
+        } catch (e: unknown) {
+          report.errors.push({ path: item.path, error: formatError(e) });
         }
       }
 
-      // 4. Process Remote Deletions (本地已删 -> 同步删除远端)
+      // 4. Process Remote Deletions
       const deletesRemote = diff.deletesRemote || [];
       for (const item of deletesRemote) {
         try {
-          const fullPath = item.remote?.fullRemotePath || `${this.remoteRoot}/${item.path}`;
+          const fullPath =
+            item.remote?.fullRemotePath || `${this.remoteRoot}/${item.path}`;
           await this.client.deleteFile(fullPath);
           delete updatedIndex[item.path];
           report.deletedRemoteCount++;
-        } catch (e: any) {
-          report.errors.push({ path: item.path, error: e.message || String(e) });
+        } catch (e: unknown) {
+          report.errors.push({ path: item.path, error: formatError(e) });
         }
       }
 
-      // 5. Process Local Deletions (远端已删 -> 同步删除本地/移入回收站)
+      // 5. Process Local Deletions
       const deletesLocal = diff.deletesLocal || [];
       for (const item of deletesLocal) {
         try {
           await this.vault.deleteFile(item.path);
           delete updatedIndex[item.path];
           report.deletedLocalCount++;
-        } catch (e: any) {
-          report.errors.push({ path: item.path, error: e.message || String(e) });
+        } catch (e: unknown) {
+          report.errors.push({ path: item.path, error: formatError(e) });
         }
       }
 

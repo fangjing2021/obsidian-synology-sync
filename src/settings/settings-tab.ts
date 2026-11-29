@@ -1,13 +1,38 @@
-// src/settings/settings-tab.ts
-import { App, PluginSettingTab, Setting, Notice } from 'obsidian';
+import { App, PluginSettingTab, Setting, Notice, Debouncer, debounce } from 'obsidian';
 import type SynologySyncPlugin from '../main';
+import { msg } from '../i18n';
 
 export class SynologySyncSettingTab extends PluginSettingTab {
   plugin: SynologySyncPlugin;
+  private debouncedSaveConnection: Debouncer<[], void>;
+  private debouncedSaveSettings: Debouncer<[], void>;
 
   constructor(app: App, plugin: SynologySyncPlugin) {
     super(app, plugin);
     this.plugin = plugin;
+
+    this.debouncedSaveConnection = debounce(
+      () => {
+        this.plugin.resetActiveSession();
+        this.plugin.saveSettings().catch(console.error);
+      },
+      500,
+      true
+    );
+
+    this.debouncedSaveSettings = debounce(
+      () => {
+        this.plugin.saveSettings().catch(console.error);
+      },
+      500,
+      true
+    );
+  }
+
+  hide(): void {
+    this.debouncedSaveConnection.run();
+    this.debouncedSaveSettings.run();
+    super.hide();
   }
 
   display(): void {
@@ -18,130 +43,189 @@ export class SynologySyncSettingTab extends PluginSettingTab {
 
     new Setting(containerEl)
       .setName('QuickConnect ID')
-      .setDesc('Your Synology QuickConnect ID (for external/WAN sync).')
-      .addText(text => text
-        .setPlaceholder('e.g. my-nas')
-        .setValue(this.plugin.settings.quickConnectId)
-        .onChange(async (value) => {
-          this.plugin.settings.quickConnectId = value.trim();
-          this.plugin.resetActiveSession();
-          await this.plugin.saveSettings();
-        }));
+      .setDesc(
+        msg(
+          'Your Synology QuickConnect ID for external/WAN synchronization.',
+          '用于外网远程同步的群晖 QuickConnect ID。'
+        )
+      )
+      .addText((text) =>
+        text
+          .setPlaceholder('my-nas')
+          .setValue(this.plugin.settings.quickConnectId)
+          .onChange((value) => {
+            this.plugin.settings.quickConnectId = value.trim();
+            this.debouncedSaveConnection();
+          })
+      );
 
     new Setting(containerEl)
-      .setName('LAN Address (Optional / 局域网地址)')
-      .setDesc('Local network address (e.g. http://192.168.1.100:5000). Highly recommended for fast, direct Gigabit sync.')
-      .addText(text => text
-        .setPlaceholder('http://192.168.1.100:5000')
-        .setValue(this.plugin.settings.lanAddress)
-        .onChange(async (value) => {
-          this.plugin.settings.lanAddress = value.trim();
-          this.plugin.resetActiveSession();
-          await this.plugin.saveSettings();
-        }));
+      .setName(msg('LAN address (optional)', '局域网地址（可选）'))
+      .setDesc(
+        msg(
+          'Local network URL (e.g. http://192.168.1.100:5000) for fast direct LAN sync.',
+          '群晖内网访问地址（例如 http://192.168.1.100:5000），在局域网内可享高速直连。'
+        )
+      )
+      .addText((text) =>
+        text
+          .setPlaceholder('http://192.168.1.100:5000')
+          .setValue(this.plugin.settings.lanAddress)
+          .onChange((value) => {
+            this.plugin.settings.lanAddress = value.trim();
+            this.debouncedSaveConnection();
+          })
+      );
 
     new Setting(containerEl)
-      .setName('DSM Account')
-      .setDesc('Synology DSM username.')
-      .addText(text => text
-        .setPlaceholder('admin')
-        .setValue(this.plugin.settings.account)
-        .onChange(async (value) => {
-          this.plugin.settings.account = value.trim();
-          this.plugin.resetActiveSession();
-          await this.plugin.saveSettings();
-        }));
+      .setName(msg('DSM account', '群晖 DSM 账号'))
+      .setDesc(msg('Synology DSM username.', '用于登录群晖 DSM 的用户名。'))
+      .addText((text) =>
+        text
+          .setPlaceholder('username')
+          .setValue(this.plugin.settings.account)
+          .onChange((value) => {
+            this.plugin.settings.account = value.trim();
+            this.debouncedSaveConnection();
+          })
+      );
 
     new Setting(containerEl)
-      .setName('DSM Password')
-      .setDesc('Password is stored locally on this device in data.json (plain text). 密码仅存储于本设备配置文件中。')
-      .addText(text => {
+      .setName(msg('DSM password', '群晖 DSM 密码'))
+      .setDesc(
+        msg(
+          'Password is stored locally on this device in data.json (plain text).',
+          '密码仅明文保存在本机插件配置文件 data.json 中，不会上传至第三方服务器。'
+        )
+      )
+      .addText((text) => {
         text.inputEl.type = 'password';
         text
           .setPlaceholder('••••••••')
           .setValue(this.plugin.settings.password)
-          .onChange(async (value) => {
+          .onChange((value) => {
             this.plugin.settings.password = value;
-            this.plugin.resetActiveSession();
-            await this.plugin.saveSettings();
+            this.debouncedSaveConnection();
           });
       });
 
     new Setting(containerEl)
-      .setName('Remote Vault Path')
-      .setDesc('Target directory path on Synology NAS.')
-      .addText(text => text
-        .setPlaceholder('/homes/username/ObsidianVault')
-        .setValue(this.plugin.settings.remotePath)
-        .onChange(async (value) => {
-          this.plugin.settings.remotePath = value.trim();
-          this.plugin.resetActiveSession();
-          await this.plugin.saveSettings();
-        }));
+      .setName(msg('Remote vault path', '群晖远端目录路径'))
+      .setDesc(
+        msg(
+          'Target directory path on Synology NAS. Changing this safely resets the sync index.',
+          '群晖 NAS 上的同步目标文件夹路径。变更路径时将自动安全重置同步基准索引。'
+        )
+      )
+      .addText((text) =>
+        text
+          .setPlaceholder('/homes/username/ObsidianVault')
+          .setValue(this.plugin.settings.remotePath)
+          .onChange((value) => {
+            this.plugin.settings.remotePath = value.trim();
+            this.debouncedSaveConnection();
+          })
+      );
 
     new Setting(containerEl)
-      .setName('Test Connection')
-      .setDesc('Test network reachability and authentication with your NAS.')
-      .addButton(btn => btn
-        .setButtonText('Test Connection')
-        .setCta()
-        .onClick(async () => {
-          btn.setDisabled(true);
-          btn.setButtonText('Testing...');
-          try {
-            await this.plugin.testConnection();
-            new Notice('✓ Successfully connected to Synology NAS!');
-          } catch (e: unknown) {
-            const msg = e instanceof Error ? e.message : String(e);
-            new Notice(`✗ Connection failed: ${msg}`);
-          } finally {
-            btn.setDisabled(false);
-            btn.setButtonText('Test Connection');
-          }
-        }));
+      .setName(msg('Test connection', '测试连接'))
+      .setDesc(
+        msg(
+          'Test network reachability and authentication with your NAS.',
+          '检测当前网络链路与群晖账号密码鉴权是否可用。'
+        )
+      )
+      .addButton((btn) =>
+        btn
+          .setButtonText(msg('Test connection', '测试连接'))
+          .setCta()
+          .onClick(async () => {
+            this.debouncedSaveConnection.run();
+            btn.setDisabled(true);
+            btn.setButtonText(msg('Testing...', '测试中...'));
+            try {
+              await this.plugin.testConnection();
+              new Notice(
+                msg(
+                  '✓ Successfully connected to Synology NAS!',
+                  '✓ 已成功连接至群晖 NAS！'
+                )
+              );
+            } catch (e: unknown) {
+              const errMsg = e instanceof Error ? e.message : String(e);
+              new Notice(
+                msg(`✗ Connection failed: ${errMsg}`, `✗ 连接失败：${errMsg}`)
+              );
+            } finally {
+              btn.setDisabled(false);
+              btn.setButtonText(msg('Test connection', '测试连接'));
+            }
+          })
+      );
 
     new Setting(containerEl).setName('Synchronization').setHeading();
 
     new Setting(containerEl)
-      .setName('Auto-sync on Startup')
-      .setDesc('Automatically synchronize files when Obsidian opens.')
-      .addToggle(toggle => toggle
-        .setValue(this.plugin.settings.autoSyncOnStartup)
-        .onChange(async (value) => {
-          this.plugin.settings.autoSyncOnStartup = value;
-          await this.plugin.saveSettings();
-        }));
+      .setName(msg('Auto-sync on startup', '启动时自动同步'))
+      .setDesc(
+        msg(
+          'Automatically synchronize files when Obsidian opens.',
+          '在 Obsidian 打开并完成工作区加载后自动执行一次双向同步。'
+        )
+      )
+      .addToggle((toggle) =>
+        toggle
+          .setValue(this.plugin.settings.autoSyncOnStartup)
+          .onChange(async (value) => {
+            this.plugin.settings.autoSyncOnStartup = value;
+            await this.plugin.saveSettings();
+          })
+      );
 
     new Setting(containerEl)
-      .setName('Periodic Sync Interval')
-      .setDesc('Automatically synchronize at specified intervals.')
-      .addDropdown(dropdown => dropdown
-        .addOption('0', 'Disabled')
-        .addOption('5', 'Every 5 minutes')
-        .addOption('15', 'Every 15 minutes')
-        .addOption('30', 'Every 30 minutes')
-        .setValue(String(this.plugin.settings.syncIntervalMinutes || 0))
-        .onChange(async (value) => {
-          this.plugin.settings.syncIntervalMinutes = parseInt(value, 10);
-          await this.plugin.saveSettings();
-          this.plugin.setupSyncInterval();
-        }));
+      .setName(msg('Periodic sync interval', '定时自动同步间隔'))
+      .setDesc(
+        msg(
+          'Automatically synchronize at specified intervals.',
+          '按固定时间间隔自动执行后台同步。'
+        )
+      )
+      .addDropdown((dropdown) =>
+        dropdown
+          .addOption('0', msg('Disabled', '已关闭'))
+          .addOption('5', msg('Every 5 minutes', '每 5 分钟'))
+          .addOption('15', msg('Every 15 minutes', '每 15 分钟'))
+          .addOption('30', msg('Every 30 minutes', '每 30 分钟'))
+          .setValue(String(this.plugin.settings.syncIntervalMinutes || 0))
+          .onChange(async (value) => {
+            this.plugin.settings.syncIntervalMinutes = parseInt(value, 10);
+            await this.plugin.saveSettings();
+            this.plugin.setupSyncInterval();
+          })
+      );
 
     new Setting(containerEl)
-      .setName('Ignore Patterns')
-      .setDesc('Paths or wildcard patterns to ignore during sync (one pattern per line). Supported: *.tmp, folder/**, ._*')
-      .addTextArea(text => {
+      .setName(msg('Ignore patterns', '忽略规则列表'))
+      .setDesc(
+        msg(
+          'Paths or glob patterns to ignore during sync (one per line). Supports *, **, ?, and folder/**.',
+          '同步时跳过的文件或目录匹配规则（每行一条）。支持 *、**、? 及 folder/**。'
+        )
+      )
+      .addTextArea((text) => {
         text.inputEl.rows = 6;
         text.inputEl.cols = 40;
         text
-          .setPlaceholder(`${this.app.vault.configDir}/**\n.git/**\n*.tmp\n.DS_Store`)
+          .setPlaceholder(
+            `${this.app.vault.configDir}/**\n.git/**\n#recycle/**\n@eaDir/**\n*.tmp\n.DS_Store`
+          )
           .setValue((this.plugin.settings.ignorePatterns || []).join('\n'))
-          .onChange(async (value) => {
+          .onChange((value) => {
             this.plugin.settings.ignorePatterns = value
               .split('\n')
-              .map(line => line.trim())
-              .filter(line => line.length > 0);
-            await this.plugin.saveSettings();
+              .map((line) => line.trim())
+              .filter((line) => line.length > 0);
+            this.debouncedSaveSettings();
           });
       });
   }

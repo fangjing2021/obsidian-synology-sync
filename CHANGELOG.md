@@ -2,7 +2,7 @@
 
 - **项目名称**：Synology QuickSync (`synology-quicksync`)
 - **作者**：`fang`
-- **当前版本**：`1.3.4`
+- **当前版本**：`1.3.5`
 - **群晖同步目标路径**：`/homes/username/ObsidianVault`
 
 ---
@@ -24,6 +24,28 @@
 ---
 
 ## 二、版本更新日志 (Changelog)
+
+### [1.3.5] - 2026-11-29
+- **严重问题修复：修复文件修改时间在群晖端变成 1970-01-21（GitHub Issue #1）**：
+  - 修复 `uploadFile` 向群晖 `SYNO.FileStation.Upload` (v2) 传入秒级 `mtime`、被 DSM 按毫秒解析导致时间回退到 `1970-01-21` 的核心缺陷，统一规范为毫秒级时间戳传递；
+  - 将内部时间契约统一为严格毫秒级，消除 `1970` 时间戳在 `diff-engine` 阈值判断中导致的量级混淆。
+- **严重问题修复：彻底解决跨设备首次全量拉取后二次同步全员触发冲突副本（GitHub Issue #2）**：
+  - 下载写盘时通过 `DataWriteOptions` 传递远端 `mtime` 并在落盘后通过 `adapter.stat()` 回读真实磁盘 `mtime` 存入 `syncIndex.localMtime`，杜绝移动端或文件系统忽略 `mtime` 引发的假性“双端修改”；
+  - 上传及冲突收敛后调用 `SYNO.FileStation.List (method=getinfo)` 回读远端真实 `mtime` 并更新基准索引，消除 NAS 时钟偏差引发的“乒乓”同步与反复生成冲突副本问题；
+  - 冲突生成安全副本后以本地版本覆盖远端收敛并防嵌套后缀，保证每次真实冲突仅生成唯一 1 次安全副本。
+- **数据安全与同步性能加固（P0-3 / P1-5 / P2）**：
+  - 引入 `syncIndexScope` 绑定 `remotePath`：修改远端同步路径时自动安全清空基准索引，防止因切至空目录而误删整个本地 Vault；
+  - `listFiles` 增加前置过滤回调，递归前直接跳过 `.git/**`、`#recycle/**`、`@eaDir/**` 与 Obsidian 配置目录；并在每次同步后自动清理双端均已删除的 `syncIndex` 僵尸条目；
+  - `pingFn` 透传 `timeoutMs` 参数（保留 QuickConnect 中继的 `4000ms` 探测窗口）；
+  - 引入强类型 `SynologyApiError` 与并发互斥自动重登机制，全面覆盖列目录/上传/下载/删除全阶段的会话失效（105/106/107/119）无缝重连；
+  - 远端删除遇到 DSM 错误码 `408`（文件已被他端删除）时幂等返回成功并清理索引；
+  - 全部 URL 中的 `_sid` 统一执行 `encodeURIComponent` 编码；升级高熵 `crypto.randomUUID()` multipart boundary；超过 `10MB` 的大文件传输降级为串行以降低移动端内存峰值；
+  - `isIgnored` 升级完整的 glob 通配支持（`*`、`**`、`?`）并修复无斜杠字面量误匹配目录边界。
+- **工程规范与体验优化（P3）**：
+  - 设置页连接输入框与忽略规则框增加 `500ms` 防抖，并在失焦关闭或点击测试连接时立即刷盘；
+  - 定时同步改用 `this.registerInterval` 管理；消除 `DEFAULT_SETTINGS.ignorePatterns` 浅拷贝；
+  - 全量移除源码中 `any` 类型，统一 `catch (e: unknown)`，并随 Obsidian 语言环境自动切换中/英文提示；
+  - 恢复公开提交完整 Vitest 测试套件（88/88 通过，含 Issue #1/#2 全部回归用例），优化 `.gitignore` 规范。
 
 ### [1.3.4] - 2026-11-07
 - **修复设置面板标题合规错误 (Settings Headings Compliance)**：

@@ -1,68 +1,75 @@
 import { LocalFileItem, RemoteFileItem, DiffResult, SyncIndex } from '../types';
 
+function globToRegExpSource(pattern: string): string {
+  return pattern
+    .replace(/[.+^${}()|[\]\\]/g, '\\$&')
+    .replace(/\/\*\*\//g, '___SLASH_DOUBLE_STAR_SLASH___')
+    .replace(/\*\*/g, '___DOUBLE_STAR___')
+    .replace(/\*/g, '[^/]*')
+    .replace(/\?/g, '[^/]')
+    .replace(/___SLASH_DOUBLE_STAR_SLASH___/g, '(?:/|/.*/)')
+    .replace(/___DOUBLE_STAR___/g, '.*');
+}
+
+function globToRegExp(pattern: string): RegExp {
+  return new RegExp(`^${globToRegExpSource(pattern)}$`);
+}
+
 export function isIgnored(path: string, ignorePatterns: string[]): boolean {
   const normalizedPath = path.replace(/\\/g, '/').replace(/^\/+/, '');
   const basename = normalizedPath.split('/').pop() || '';
 
   for (const pattern of ignorePatterns) {
     if (!pattern || pattern.trim() === '') continue;
-    const cleanPattern = pattern.trim().replace(/\\/g, '/');
+    const cleanPattern = pattern.trim().replace(/\\/g, '/').replace(/^\/+/, '');
+    if (!cleanPattern) continue;
 
-    // AppleDouble file pattern: ._*
-    if (cleanPattern === '._*' || cleanPattern.endsWith('/._*')) {
-      if (basename.startsWith('._')) return true;
-      continue;
-    }
-
-    // Wildcard match for extensions: *.tmp
-    if (cleanPattern.startsWith('*.')) {
-      const ext = cleanPattern.slice(1);
-      if (normalizedPath.endsWith(ext)) return true;
-      continue;
-    }
-
-    // Directory wildcard pattern: /**
-    if (cleanPattern.endsWith('/**')) {
-      const dirPrefix = cleanPattern.slice(0, -3).replace(/^\/+/, '').replace(/\/+$/, '');
-      if (
-        normalizedPath === dirPrefix ||
-        normalizedPath.startsWith(dirPrefix + '/') ||
-        normalizedPath.includes('/' + dirPrefix + '/')
-      ) {
+    // Directory patterns: e.g. "folder/**", ".git/**", ".cache/", "/archive/"
+    if (cleanPattern.endsWith('/**') || cleanPattern.endsWith('/')) {
+      const dirPrefix = cleanPattern.replace(/(\/\*\*|\/)$/, '');
+      if (!dirPrefix) {
+        if (cleanPattern === '/**') return true;
+        continue;
+      }
+      const dirSource = globToRegExpSource(dirPrefix);
+      // Single-segment folder rule matches at root or any nesting depth; path-qualified rule matches from vault root
+      const dirRegex = dirPrefix.includes('/')
+        ? new RegExp(`^${dirSource}(?:$|/)`)
+        : new RegExp(`(?:^|/)${dirSource}(?:$|/)`);
+      if (dirRegex.test(normalizedPath)) {
         return true;
       }
       continue;
     }
 
-    // Directory pattern with trailing slash: e.g. .cache/ or /archive/
-    if (cleanPattern.endsWith('/')) {
-      const dirName = cleanPattern.replace(/^\/+/, '').replace(/\/+$/, '');
-      if (
-        normalizedPath === dirName ||
-        normalizedPath.startsWith(dirName + '/') ||
-        normalizedPath.includes('/' + dirName + '/')
-      ) {
-        return true;
+    // Wildcard patterns (*, **, ?): e.g. "*.tmp", "._*", "prefix*", "folder/*.md"
+    if (cleanPattern.includes('*') || cleanPattern.includes('?')) {
+      const regex = globToRegExp(cleanPattern);
+      if (cleanPattern.includes('/')) {
+        if (regex.test(normalizedPath)) return true;
+      } else {
+        if (regex.test(basename) || regex.test(normalizedPath)) return true;
       }
       continue;
     }
 
-    // Direct basename or path match (e.g. .DS_Store, cache/workspace.json)
-    const cleanExact = cleanPattern.replace(/^\/+/, '');
-    if (
-      normalizedPath === cleanExact ||
-      normalizedPath.endsWith('/' + cleanExact) ||
-      normalizedPath.startsWith(cleanExact + '/') ||
-      normalizedPath.includes('/' + cleanExact + '/')
-    ) {
-      return true;
+    // Literal exact match (no wildcards, no trailing slash)
+    if (cleanPattern.includes('/')) {
+      if (normalizedPath === cleanPattern) return true;
+    } else {
+      if (basename === cleanPattern) return true;
     }
   }
   return false;
 }
 
-function normalizeMtime(mtime: number): number {
-  return Math.floor(mtime > 10000000000 ? mtime / 1000 : mtime);
+/**
+ * Normalize millisecond Unix timestamp to integer seconds for +-2s tolerance comparison.
+ * Internal contract requires all mtime values to be in milliseconds.
+ */
+function toSeconds(mtimeMs: number): number {
+  if (!Number.isFinite(mtimeMs) || mtimeMs <= 0) return 0;
+  return Math.floor(mtimeMs / 1000);
 }
 
 export function computeDiff(
@@ -102,20 +109,16 @@ export function computeDiff(
     if (!remote) {
       // Local exists, Remote does not exist
       if (last) {
-        // Was previously synced, missing on remote
-        const localMtimeSec = normalizeMtime(local.mtime);
-        const lastLocalMtimeSec = normalizeMtime(last.localMtime);
+        const localMtimeSec = toSeconds(local.mtime);
+        const lastLocalMtimeSec = toSeconds(last.localMtime);
         const localModified = Math.abs(localMtimeSec - lastLocalMtimeSec) > 2 || local.size !== last.size;
 
         if (!localModified) {
-          // Deleted on remote, local unchanged -> delete locally
           result.deletesLocal.push({ path, action: 'delete_local', local, reason: 'Deleted on remote' });
         } else {
-          // Re-created or modified locally after remote deletion -> re-upload
           result.uploads.push({ path, action: 'upload', local, reason: 'Modified locally after remote deletion' });
         }
       } else {
-        // New file created locally
         result.uploads.push({ path, action: 'upload', local, reason: 'New local file' });
       }
     } else {
@@ -125,13 +128,13 @@ export function computeDiff(
         continue;
       }
 
-      const localMtimeSec = normalizeMtime(local.mtime);
-      const remoteMtimeSec = normalizeMtime(remote.mtime);
+      const localMtimeSec = toSeconds(local.mtime);
+      const remoteMtimeSec = toSeconds(remote.mtime);
 
       if (last) {
         // 3-way comparison against last sync baseline
-        const lastLocalMtimeSec = normalizeMtime(last.localMtime);
-        const lastRemoteMtimeSec = normalizeMtime(last.remoteMtime);
+        const lastLocalMtimeSec = toSeconds(last.localMtime);
+        const lastRemoteMtimeSec = toSeconds(last.remoteMtime);
 
         const localChanged =
           (Math.abs(localMtimeSec - lastLocalMtimeSec) > 2 || local.size !== last.size) &&
@@ -148,7 +151,6 @@ export function computeDiff(
         } else if (!localChanged && remoteChanged) {
           result.downloads.push({ path, action: 'download', local, remote, reason: 'Remote modified since last sync' });
         } else {
-          // Both modified!
           if (Math.abs(localMtimeSec - remoteMtimeSec) <= 2 && local.size === remote.size) {
             result.skips.push({ path, action: 'skip', local, remote, reason: 'Both modified to identical size and timestamp' });
           } else {
@@ -162,7 +164,6 @@ export function computeDiff(
         } else if (remoteMtimeSec > localMtimeSec + 2) {
           result.downloads.push({ path, action: 'download', local, remote, reason: 'Remote newer' });
         } else {
-          // |localMtime - remoteMtime| <= 2
           if (local.md5 && remote.md5) {
             result.conflicts.push({ path, action: 'conflict', local, remote, reason: 'Concurrent modification' });
           } else {
@@ -183,23 +184,36 @@ export function computeDiff(
     const last = lastSyncIndex?.[path];
 
     if (last) {
-      // Was previously synced, now missing locally
-      const remoteMtimeSec = normalizeMtime(remote.mtime);
-      const lastRemoteMtimeSec = normalizeMtime(last.remoteMtime);
+      const remoteMtimeSec = toSeconds(remote.mtime);
+      const lastRemoteMtimeSec = toSeconds(last.remoteMtime);
       const remoteModified = Math.abs(remoteMtimeSec - lastRemoteMtimeSec) > 2 || remote.size !== last.size;
 
       if (!remoteModified) {
-        // Deleted locally, remote unchanged -> delete on remote
         result.deletesRemote.push({ path, action: 'delete_remote', remote, reason: 'Deleted on local' });
       } else {
-        // Remote modified after local deletion -> re-download
         result.downloads.push({ path, action: 'download', remote, reason: 'Modified on remote after local deletion' });
       }
     } else {
-      // New file created on remote
       result.downloads.push({ path, action: 'download', remote, reason: 'New remote file' });
     }
   }
 
   return result;
+}
+
+export function normalizeRemoteScope(remotePath: string | undefined): string {
+  return (remotePath || '').trim().replace(/\/+$/, '');
+}
+
+export function resolveSyncIndexForScope(
+  savedIndex: SyncIndex | undefined,
+  savedScope: string | undefined,
+  currentRemotePath: string | undefined
+): { syncIndex: SyncIndex; scope: string; reset: boolean } {
+  const currentScope = normalizeRemoteScope(currentRemotePath);
+  const cleanSavedScope = normalizeRemoteScope(savedScope);
+  if (cleanSavedScope && cleanSavedScope !== currentScope) {
+    return { syncIndex: {}, scope: currentScope, reset: true };
+  }
+  return { syncIndex: savedIndex || {}, scope: currentScope, reset: false };
 }

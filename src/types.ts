@@ -22,8 +22,9 @@ export const DEFAULT_SETTINGS: SynoSyncSettings = {
     'Thumbs.db',
     'desktop.ini',
     '.git/**',
+    '#recycle/**',
+    '@eaDir/**',
     '*.tmp',
-    '*.syno_download.tmp'
   ],
 };
 
@@ -31,7 +32,7 @@ export interface RemoteFileItem {
   path: string;           // 相对库根目录路径，例如 "Notes/idea.md"
   fullRemotePath: string; // 完整群晖路径，例如 "/homes/user/Vault/Notes/idea.md"
   isdir: boolean;
-  mtime: number;          // 秒级或毫秒级时间戳
+  mtime: number;          // 毫秒级 Unix 时间戳
   size: number;
   md5?: string;
 }

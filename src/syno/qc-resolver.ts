@@ -1,7 +1,68 @@
 // src/syno/qc-resolver.ts
 
 export type PingFunction = (url: string, timeoutMs: number) => Promise<boolean>;
-export type QCHttpFetcher = (url: string, body: any) => Promise<any>;
+
+export interface ServRequestItem {
+  version: number;
+  command: string;
+  stop_when_error: boolean;
+  stop_when_success: boolean;
+  id: string;
+  serverID: string;
+  is_gofile: boolean;
+  path: string;
+}
+
+export interface ServInterfaceInfo {
+  ip?: string;
+}
+
+export interface ServServerInfo {
+  ddns?: string;
+  fqdn?: string;
+  interface?: ServInterfaceInfo[];
+  external?: {
+    ip?: string;
+  };
+}
+
+export interface ServServiceInfo {
+  id?: string;
+  port?: number;
+  ext_port?: number;
+  relay_dn?: string;
+  relay_ip?: string;
+  relay_port?: number;
+}
+
+export interface ServResponseItem {
+  command?: string;
+  errno?: number;
+  id?: string;
+  sites?: string[];
+  server?: ServServerInfo;
+  service?: ServServiceInfo;
+  env?: {
+    control_host?: string;
+    relay_region?: string;
+  };
+  smartdns?: {
+    host?: string;
+    lan?: string[];
+  };
+}
+
+export type QCHttpFetcher = (url: string, body: ServRequestItem[]) => Promise<unknown>;
+
+function normalizeServItems(res: unknown): ServResponseItem[] {
+  if (Array.isArray(res)) {
+    return res.filter((item): item is ServResponseItem => Boolean(item && typeof item === 'object'));
+  }
+  if (res && typeof res === 'object') {
+    return [res as ServResponseItem];
+  }
+  return [];
+}
 
 export interface ServerInfoResult {
   lanIps: string[];
@@ -207,12 +268,12 @@ export class QuickConnectResolver {
 
       try {
         const res = await this.qcFetcher(ep, payload);
-        const items = Array.isArray(res) ? res : res ? [res] : [];
+        const items = normalizeServItems(res);
 
         // 处理 errno === 4 时的区域控制服务器重定向 (如 sites: ["cnc.quickconnect.cn"])
         const redirectSites: string[] = [];
         for (const item of items) {
-          if (item && Array.isArray(item.sites)) {
+          if (Array.isArray(item.sites)) {
             for (const site of item.sites) {
               if (typeof site === 'string' && site.trim()) {
                 const siteUrl = site.startsWith('http') ? site : `https://${site.trim()}/Serv.php`;
@@ -228,7 +289,10 @@ export class QuickConnectResolver {
         }
 
         // 解析 errno === 0 的有效 server 信息
-        const successItems = items.filter((item) => item && item.errno === 0 && item.server);
+        const successItems = items.filter(
+          (item): item is ServResponseItem & { server: ServServerInfo } =>
+            item.errno === 0 && Boolean(item.server)
+        );
         if (successItems.length > 0) {
           const first = successItems[0];
           const lanIps: string[] = [];
@@ -275,7 +339,7 @@ export class QuickConnectResolver {
               isTunnelExists = true;
               if (item.service?.relay_dn) relayDn = item.service.relay_dn;
               if (item.service?.relay_ip) relayIp = item.service.relay_ip;
-              relayPort = Number(item.service.relay_port);
+              relayPort = Number(item.service?.relay_port);
               // 优先绑定已激活隧道项对应的精确 relay_region (例如 "cn4"，避免被无隧道项的通用 "cn" 覆盖)
               if (item.env?.relay_region) {
                 relayRegion = item.env.relay_region;
@@ -353,17 +417,17 @@ export class QuickConnectResolver {
 
       try {
         const res = await this.qcFetcher(controlEndpoint, tunnelPayload);
-        const items = Array.isArray(res) ? res : res ? [res] : [];
+        const items = normalizeServItems(res);
         for (const item of items) {
-          if (item && item.errno === 0) {
+          if (item.errno === 0) {
             if (item.env?.relay_region) relayRegion = item.env.relay_region;
             if (item.env?.control_host) controlHost = item.env.control_host;
             if (item.service?.relay_dn) relayDn = item.service.relay_dn;
             if (item.service?.relay_ip) relayIp = item.service.relay_ip;
-            if (Number(item.service?.relay_port) > 0) relayPort = Number(item.service.relay_port);
+            if (Number(item.service?.relay_port) > 0) relayPort = Number(item.service?.relay_port);
           }
         }
-      } catch (e) {
+      } catch (e: unknown) {
         console.warn('[QuickConnectResolver] request_tunnel failed:', e);
       }
     }
