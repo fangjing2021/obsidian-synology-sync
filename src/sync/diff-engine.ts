@@ -28,7 +28,6 @@ export function isIgnored(path: string, ignorePatterns: string[]): boolean {
     if (cleanPattern.endsWith('/**') || cleanPattern.endsWith('/')) {
       const dirPrefix = cleanPattern.replace(/(\/\*\*|\/)$/, '');
       if (!dirPrefix) {
-        if (cleanPattern === '/**') return true;
         continue;
       }
       const dirSource = globToRegExpSource(dirPrefix);

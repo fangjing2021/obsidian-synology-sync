@@ -1,9 +1,9 @@
 # Synology QuickSync for Obsidian (`synology-quicksync`)
 
-[![Version](https://img.shields.io/badge/version-1.3.5-blue.svg)](package.json)
+[![Version](https://img.shields.io/badge/version-1.3.6-blue.svg)](package.json)
 [![Author](https://img.shields.io/badge/author-fang-orange.svg)](https://github.com/fangjing2021)
 [![License](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
-[![Tests](https://img.shields.io/badge/tests-88%2F88%20passing-brightgreen.svg)](tests/)
+[![Tests](https://img.shields.io/badge/tests-91%2F91%20passing-brightgreen.svg)](tests/)
 
 A secure, private, zero-deployment 3-way synchronization plugin connecting your Obsidian vault directly to your Synology NAS. Powered by DSM's native File Station Web API and Synology QuickConnect smart relay routing.
 

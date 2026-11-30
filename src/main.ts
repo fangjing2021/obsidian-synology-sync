@@ -477,7 +477,8 @@ export default class SynologySyncPlugin extends Plugin {
         ...(this.settings.ignorePatterns || []),
         `${this.app.vault.configDir}/**`,
       ];
-      const shouldIgnoreRemote = (relPath: string) => isIgnored(relPath, effectiveIgnore);
+      const shouldIgnoreRemote = (relPath: string, isdir: boolean) =>
+        isIgnored(isdir ? `${relPath}/` : relPath, effectiveIgnore);
 
       let remoteFiles: RemoteFileItem[];
       try {

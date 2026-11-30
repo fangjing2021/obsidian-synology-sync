@@ -188,28 +188,35 @@ export class SyncManager {
           const baseName = rawBaseName.replace(/ \(conflict-syno-[^)]+\)$/, '');
           const conflictPath = `${dir}${baseName} (conflict-syno-${timestamp})${ext}`;
 
+          const localContent = item.local ? await this.vault.readBinary(item.path) : null;
+
           await this.vault.writeBinaryAtomic(conflictPath, remoteContent, item.remote.mtime);
 
-          if (item.local) {
-            const localContent = await this.vault.readBinary(item.path);
-            const folder =
-              slashIdx !== -1
-                ? `${this.remoteRoot}/${item.path.substring(0, slashIdx)}`
-                : this.remoteRoot;
-            const localMtime = item.local.mtime || Date.now();
-            await this.client.uploadFile(folder, fileName, localContent, localMtime);
+          if (item.local && localContent) {
+            try {
+              const folder =
+                slashIdx !== -1
+                  ? `${this.remoteRoot}/${item.path.substring(0, slashIdx)}`
+                  : this.remoteRoot;
+              const localMtime = item.local.mtime || Date.now();
+              await this.client.uploadFile(folder, fileName, localContent, localMtime);
 
-            const remoteInfo =
-              typeof this.client.getRemoteFileInfo === 'function'
-                ? await this.client.getRemoteFileInfo(`${folder}/${fileName}`).catch(() => null)
-                : null;
+              const remoteInfo =
+                typeof this.client.getRemoteFileInfo === 'function'
+                  ? await this.client.getRemoteFileInfo(`${folder}/${fileName}`).catch(() => null)
+                  : null;
 
-            updatedIndex[item.path] = {
-              localMtime,
-              remoteMtime: remoteInfo?.mtime || localMtime,
-              size: localContent.byteLength,
-              md5: remoteInfo?.md5 || item.local.md5,
-            };
+              updatedIndex[item.path] = {
+                localMtime,
+                remoteMtime: remoteInfo?.mtime || localMtime,
+                size: localContent.byteLength,
+                md5: remoteInfo?.md5 || item.local.md5,
+              };
+            } catch (uploadErr: unknown) {
+              throw new Error(
+                `Conflict copy saved to ${conflictPath}, but uploading local version failed: ${formatError(uploadErr)}`
+              );
+            }
           }
 
           report.conflictCount++;
@@ -244,10 +251,10 @@ export class SyncManager {
         }
       }
 
-      // 6. Record Skips into index if not yet tracked
+      // 6. Record/refresh Skips into baseline index so converged files stay up-to-date
       const skips = diff.skips || [];
       for (const item of skips) {
-        if (!updatedIndex[item.path] && item.local && item.remote) {
+        if (item.local && item.remote) {
           updatedIndex[item.path] = {
             localMtime: item.local.mtime,
             remoteMtime: item.remote.mtime,

@@ -594,6 +594,55 @@ describe('SynologyApiClient', () => {
     expect(requestedUrls.some((u) => u.includes('eaDir'))).toBe(false);
   });
 
+  it('should not falsely prune directory via bare filename literal when isdir uses trailing slash', async () => {
+    const mockHttp: HttpRequester = vi.fn().mockImplementation(async (options: HttpRequestOptions) => {
+      if (options.url.includes(encodeURIComponent('/homes/user/Vault/archive'))) {
+        return {
+          status: 200,
+          json: {
+            success: true,
+            data: {
+              files: [
+                {
+                  path: '/homes/user/Vault/archive/note.md',
+                  name: 'note.md',
+                  isdir: false,
+                  additional: { time: { mtime: 1730000000 }, size: 12 },
+                },
+              ],
+            },
+          },
+        };
+      }
+      return {
+        status: 200,
+        json: {
+          success: true,
+          data: {
+            files: [
+              { path: '/homes/user/Vault/.git', name: '.git', isdir: true },
+              { path: '/homes/user/Vault/archive', name: 'archive', isdir: true },
+            ],
+          },
+        },
+      };
+    });
+
+    const client = new SynologyApiClient('https://my-nas.quickconnect.to', mockHttp);
+    client.setSid('test_sid_12345');
+    const patterns = ['.git/**', 'archive'];
+    const items = await client.listFiles(
+      '/homes/user/Vault',
+      undefined,
+      0,
+      new Set<string>(),
+      '',
+      (relPath, isdir) => isIgnored(isdir ? `${relPath}/` : relPath, patterns)
+    );
+
+    expect(items.map((i) => i.path)).toEqual(['archive', 'archive/note.md']);
+  });
+
   it('should read single remote file metadata via getRemoteFileInfo (P0-2)', async () => {
     const mockHttp: HttpRequester = vi.fn().mockResolvedValue({
       status: 200,

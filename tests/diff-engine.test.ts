@@ -66,6 +66,12 @@ describe('DiffEngine', () => {
     expect(isIgnored('dir/test', patterns)).toBe(true);
     expect(isIgnored('test/foo.md', patterns)).toBe(false);
     expect(isIgnored('dir/test/foo.md', patterns)).toBe(false);
+
+    // Directory entries queried with trailing '/' should ignore folder patterns but not bare filename literals
+    expect(isIgnored('archive/', ['archive'])).toBe(false);
+    expect(isIgnored('archive/', ['archive/'])).toBe(true);
+    expect(isIgnored('archive/', ['archive/**'])).toBe(true);
+    expect(isIgnored('notes/note.md', ['/'])).toBe(false);
   });
 
   it('should filter out ignored files in computeDiff', () => {

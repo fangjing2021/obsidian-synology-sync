@@ -701,4 +701,91 @@ describe('SyncManager', () => {
     expect(report.uploadedCount).toBe(2);
     expect(maxConcurrentLarge).toBe(1);
   });
+
+  it('should refresh existing syncIndex baseline on skips when both sides converge to identical state', async () => {
+    const mockVault: VaultAdapter = {
+      readBinary: vi.fn(),
+      writeBinaryAtomic: vi.fn(),
+      deleteFile: vi.fn(),
+    };
+    const mockApiClient = {} as SynologyApiClient;
+
+    const initialIndex = {
+      'converged.md': { localMtime: T_OLD, remoteMtime: T_OLD, size: 10, md5: 'old_md5' },
+    };
+    const T_CONVERGED = T_OLD + 60000;
+    const localConverged: LocalFileItem[] = [
+      { path: 'converged.md', mtime: T_CONVERGED, size: 25, md5: 'new_md5' },
+    ];
+    const remoteConverged: RemoteFileItem[] = [
+      {
+        path: 'converged.md',
+        fullRemotePath: '/homes/user/Vault/converged.md',
+        isdir: false,
+        mtime: T_CONVERGED,
+        size: 25,
+        md5: 'new_md5',
+      },
+    ];
+
+    const diff1 = computeDiff(localConverged, remoteConverged, [], initialIndex);
+    expect(diff1.skips).toHaveLength(1);
+
+    const manager = new SyncManager(mockApiClient, mockVault, '/homes/user/Vault', initialIndex);
+    const report = await manager.executeSync(diff1);
+    expect(report.updatedIndex?.['converged.md']).toEqual({
+      localMtime: T_CONVERGED,
+      remoteMtime: T_CONVERGED,
+      size: 25,
+      md5: 'new_md5',
+    });
+
+    // Subsequent edit on local only must be detected cleanly as an upload, not a false conflict
+    const localEdited: LocalFileItem[] = [
+      { path: 'converged.md', mtime: T_CONVERGED + 15000, size: 30, md5: 'edited_md5' },
+    ];
+    const diff2 = computeDiff(localEdited, remoteConverged, [], report.updatedIndex);
+    expect(diff2.uploads).toHaveLength(1);
+    expect(diff2.conflicts).toHaveLength(0);
+  });
+
+  it('should preserve baseline and report conflict copy path when pushing local version fails', async () => {
+    const mockVault: VaultAdapter = {
+      readBinary: vi.fn().mockResolvedValue(new TextEncoder().encode('local').buffer),
+      writeBinaryAtomic: vi.fn().mockResolvedValue(T_NOW),
+      deleteFile: vi.fn(),
+    };
+    const mockApiClient = {
+      downloadFile: vi.fn().mockResolvedValue(new TextEncoder().encode('remote').buffer),
+      uploadFile: vi.fn().mockRejectedValue(new Error('Upload socket hang up')),
+    } as unknown as SynologyApiClient;
+
+    const initialIndex = {
+      'shared.md': { localMtime: T_OLD, remoteMtime: T_OLD, size: 4 },
+    };
+    const localFiles: LocalFileItem[] = [{ path: 'shared.md', mtime: T_NOW, size: 5 }];
+    const remoteFiles: RemoteFileItem[] = [
+      {
+        path: 'shared.md',
+        fullRemotePath: '/homes/user/Vault/shared.md',
+        isdir: false,
+        mtime: T_NOW + 10000,
+        size: 6,
+      },
+    ];
+
+    const diff = computeDiff(localFiles, remoteFiles, [], initialIndex);
+    expect(diff.conflicts).toHaveLength(1);
+
+    const manager = new SyncManager(mockApiClient, mockVault, '/homes/user/Vault', initialIndex);
+    const report = await manager.executeSync(diff);
+
+    expect(report.conflictCount).toBe(0);
+    expect(report.errors).toHaveLength(1);
+    expect(report.errors[0].path).toBe('shared.md');
+    expect(report.errors[0].error).toContain('Conflict copy saved to shared (conflict-syno-');
+    expect(report.errors[0].error).toContain('Upload socket hang up');
+    // Baseline remains un-bumped so next sync finishes converging without losing edits
+    expect(report.updatedIndex?.['shared.md']).toEqual(initialIndex['shared.md']);
+  });
 });

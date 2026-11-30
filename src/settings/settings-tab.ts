@@ -208,8 +208,8 @@ export class SynologySyncSettingTab extends PluginSettingTab {
       .setName(msg('Ignore patterns', '忽略规则列表'))
       .setDesc(
         msg(
-          'Paths or glob patterns to ignore during sync (one per line). Supports *, **, ?, and folder/**.',
-          '同步时跳过的文件或目录匹配规则（每行一条）。支持 *、**、? 及 folder/**。'
+          'Paths or glob patterns to ignore during sync (one per line). Supports *, **, ?; end directory rules with / or /** (e.g. archive/**).',
+          '同步时跳过的路径或通配规则（每行一条）。支持 *、**、?；忽略整个目录请以 / 或 /** 结尾（如 archive/**）。'
         )
       )
       .addTextArea((text) => {
