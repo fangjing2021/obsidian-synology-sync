@@ -657,7 +657,6 @@ describe('SynologyApiClient', () => {
               additional: {
                 time: { mtime: 1730000123 },
                 size: 456,
-                md5: 'abc123',
               },
             },
           ],
@@ -669,10 +668,59 @@ describe('SynologyApiClient', () => {
     client.setSid('test_sid_12345');
     const info = await client.getRemoteFileInfo('/homes/user/Vault/note.md');
 
+    expect(mockHttp).toHaveBeenCalledWith(
+      expect.objectContaining({
+        url: expect.stringContaining(
+          `path=${encodeURIComponent(JSON.stringify(['/homes/user/Vault/note.md']))}`
+        ),
+      })
+    );
+    expect(mockHttp).toHaveBeenCalledWith(
+      expect.objectContaining({
+        url: expect.stringContaining(
+          `additional=${encodeURIComponent(JSON.stringify(['time', 'size']))}`
+        ),
+      })
+    );
     expect(info).toEqual({
       mtime: 1730000123 * 1000,
       size: 456,
-      md5: 'abc123',
+      md5: undefined,
+    });
+  });
+
+  it('should fall back to unbracketed path in getRemoteFileInfo when DSM returns error 101', async () => {
+    const mockHttp: HttpRequester = vi
+      .fn()
+      .mockResolvedValueOnce({
+        status: 200,
+        json: { success: false, error: { code: 101 } },
+      })
+      .mockResolvedValueOnce({
+        status: 200,
+        json: {
+          success: true,
+          data: {
+            files: [
+              {
+                path: '/homes/user/Vault/note.md',
+                isdir: false,
+                additional: { time: { mtime: 1730000456 }, size: 789 },
+              },
+            ],
+          },
+        },
+      });
+
+    const client = new SynologyApiClient('https://my-nas.quickconnect.to', mockHttp);
+    client.setSid('test_sid_12345');
+    const info = await client.getRemoteFileInfo('/homes/user/Vault/note.md');
+
+    expect(mockHttp).toHaveBeenCalledTimes(2);
+    expect(info).toEqual({
+      mtime: 1730000456 * 1000,
+      size: 789,
+      md5: undefined,
     });
   });
 

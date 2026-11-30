@@ -2,8 +2,10 @@ import { describe, it, expect } from 'vitest';
 import {
   computeDiff,
   isIgnored,
+  isSuspiciousMassLocalDeletion,
   normalizeRemoteScope,
   resolveSyncIndexForScope,
+  shouldResetLegacyIndex,
 } from '../src/sync/diff-engine';
 import { LocalFileItem, RemoteFileItem } from '../src/types';
 
@@ -372,6 +374,53 @@ describe('DiffEngine', () => {
       );
       expect(legacyUpgrade.reset).toBe(false);
       expect(legacyUpgrade.syncIndex).toEqual(oldIndex);
+    });
+  });
+
+  describe('Upgrade Self-Healing & Empty-NAS Safeguards (v1.3.7)', () => {
+    it('should automatically upload local file to repair unchanged legacy 1970 NAS timestamp instead of conflict/download', () => {
+      const legacyNasMs = 1794000000; // 1970-01-21 in ms
+      const localFiles: LocalFileItem[] = [
+        { path: 'a.md', mtime: T_BASE, size: 100 },
+        { path: 'b.md', mtime: T_NEWER, size: 120 },
+      ];
+      const remoteFiles: RemoteFileItem[] = [
+        { path: 'a.md', fullRemotePath: '/vault/a.md', isdir: false, mtime: legacyNasMs, size: 100 },
+        { path: 'b.md', fullRemotePath: '/vault/b.md', isdir: false, mtime: legacyNasMs, size: 100 },
+      ];
+      const staleIndex = {
+        'a.md': { localMtime: T_BASE, remoteMtime: T_BASE, size: 100 },
+        'b.md': { localMtime: T_BASE, remoteMtime: T_BASE, size: 100 },
+      };
+
+      const diff = computeDiff(localFiles, remoteFiles, [], staleIndex);
+      expect(diff.uploads.map((u) => u.path)).toEqual(['a.md', 'b.md']);
+      expect(diff.downloads).toHaveLength(0);
+      expect(diff.conflicts).toHaveLength(0);
+    });
+
+    it('should not blindly overwrite when remote 1970 file also changed size on another un-updated client', () => {
+      const diff = computeDiff(
+        [{ path: 'c.md', mtime: T_BASE, size: 100 }],
+        [{ path: 'c.md', fullRemotePath: '/vault/c.md', isdir: false, mtime: 1794000000, size: 220 }],
+        [],
+        { 'c.md': { localMtime: T_BASE, remoteMtime: T_BASE, size: 100 } }
+      );
+      expect(diff.downloads).toHaveLength(1);
+      expect(diff.uploads).toHaveLength(0);
+    });
+
+    it('should detect legacy pre-1.3.5 index without scope and suspicious empty-NAS mass deletion', () => {
+      const sampleIndex = { 'a.md': { localMtime: T_BASE, remoteMtime: T_BASE, size: 10 } };
+      expect(shouldResetLegacyIndex(sampleIndex, undefined)).toBe(true);
+      expect(shouldResetLegacyIndex(sampleIndex, '')).toBe(true);
+      expect(shouldResetLegacyIndex(sampleIndex, '/homes/user/Vault')).toBe(false);
+      expect(shouldResetLegacyIndex({}, undefined)).toBe(false);
+
+      expect(isSuspiciousMassLocalDeletion(0, 5, 5)).toBe(true);
+      expect(isSuspiciousMassLocalDeletion(1, 5, 4)).toBe(false);
+      expect(isSuspiciousMassLocalDeletion(0, 1, 1)).toBe(false);
+      expect(isSuspiciousMassLocalDeletion(0, 5, 2)).toBe(false);
     });
   });
 });

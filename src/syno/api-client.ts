@@ -322,9 +322,19 @@ export class SynologyApiClient {
 
   async getRemoteFileInfo(fullRemotePath: string): Promise<RemoteFileMeta | null> {
     return await this.withSessionRetry(async () => {
-      const url = `${this.baseUrl}/webapi/entry.cgi?api=SYNO.FileStation.List&version=2&method=getinfo&path=${encodeURIComponent(fullRemotePath)}&additional=time,size,md5&_sid=${encodeURIComponent(this.sid)}`;
-      const res = await this.http({ url, method: 'GET' });
-      const json = asSynoResponse<FileListData>(res.json);
+      const fetchInfo = async (useJsonArrays: boolean) => {
+        const pathParam = useJsonArrays ? JSON.stringify([fullRemotePath]) : fullRemotePath;
+        const additionalParam = useJsonArrays ? JSON.stringify(['time', 'size']) : 'time,size';
+        const url = `${this.baseUrl}/webapi/entry.cgi?api=SYNO.FileStation.List&version=2&method=getinfo&path=${encodeURIComponent(pathParam)}&additional=${encodeURIComponent(additionalParam)}&_sid=${encodeURIComponent(this.sid)}`;
+        const res = await this.http({ url, method: 'GET' });
+        return asSynoResponse<FileListData>(res.json);
+      };
+
+      let json = await fetchInfo(true);
+      if (json && !json.success && json.error?.code === 101) {
+        json = await fetchInfo(false);
+      }
+
       if (!json || !json.success) {
         const code = json?.error?.code;
         if (typeof code === 'number' && SESSION_EXPIRED_CODES.has(code)) {

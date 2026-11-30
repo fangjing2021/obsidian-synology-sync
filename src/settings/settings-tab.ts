@@ -1,4 +1,4 @@
-import { App, PluginSettingTab, Setting, Notice, Debouncer, debounce } from 'obsidian';
+import { App, Modal, PluginSettingTab, Setting, Notice, Debouncer, debounce } from 'obsidian';
 import type SynologySyncPlugin from '../main';
 import { msg } from '../i18n';
 
@@ -228,5 +228,84 @@ export class SynologySyncSettingTab extends PluginSettingTab {
             this.debouncedSaveSettings();
           });
       });
+
+    new Setting(containerEl)
+      .setName(msg('Reset sync baseline', '重置同步记录'))
+      .setDesc(
+        msg(
+          'Clear only the local sync index cache without deleting any local notes, NAS files, or login settings.',
+          '仅清空本设备的本地同步记录缓存，不会删除任何本地笔记、群晖文件或账号配置，可用于异常状态后重新对齐。'
+        )
+      )
+      .addButton((btn) =>
+        btn.setButtonText(msg('Reset sync baseline', '重置同步记录')).onClick(() => {
+          if (this.plugin.isSyncRunning()) {
+            new Notice(
+              msg(
+                'Sync is currently running. Please wait until it finishes before resetting.',
+                '当前正在同步中，请等待本次同步结束后再点击重置。'
+              )
+            );
+            return;
+          }
+          new ResetSyncBaselineModal(this.app, async () => {
+            const ok = await this.plugin.resetSyncBaseline();
+            if (ok) {
+              new Notice(
+                msg(
+                  '✓ Sync baseline reset. Tap Sync to re-compare files cleanly.',
+                  '✓ 已重置同步记录，下次同步将重新安全比对两端文件。'
+                )
+              );
+            } else {
+              new Notice(
+                msg(
+                  'Sync is currently running. Please wait until it finishes before resetting.',
+                  '当前正在同步中，请等待本次同步结束后再点击重置。'
+                )
+              );
+            }
+          }).open();
+        })
+      );
+  }
+}
+
+class ResetSyncBaselineModal extends Modal {
+  private onConfirm: () => Promise<void> | void;
+
+  constructor(app: App, onConfirm: () => Promise<void> | void) {
+    super(app);
+    this.onConfirm = onConfirm;
+  }
+
+  onOpen(): void {
+    this.setTitle(msg('Reset sync baseline?', '确认重置同步记录？'));
+    this.contentEl.createEl('p', {
+      text: msg(
+        'This clears only the local sync comparison cache. Your local notes, Synology NAS files, and login settings will NOT be deleted. On the next sync, files will be compared cleanly by modification time (if the same file differs on both sides, the newer version is kept).',
+        '此操作仅清空本机插件记录的同步对照缓存，不会删除任何本地笔记、群晖端文件，也不会清除账号密码与路径设置。下次同步时将重新按修改时间比对两端文件（若同一文件两端内容不同，将保留修改时间较新的一端）。'
+      ),
+    });
+
+    new Setting(this.contentEl)
+      .addButton((btn) =>
+        btn.setButtonText(msg('Cancel', '取消')).onClick(() => {
+          this.close();
+        })
+      )
+      .addButton((btn) =>
+        btn
+          .setButtonText(msg('Reset', '确认重置'))
+          .setCta()
+          .onClick(async () => {
+            this.close();
+            await this.onConfirm();
+          })
+      );
+  }
+
+  onClose(): void {
+    this.contentEl.empty();
   }
 }

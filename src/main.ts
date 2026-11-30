@@ -23,8 +23,10 @@ import {
 import {
   computeDiff,
   isIgnored,
+  isSuspiciousMassLocalDeletion,
   normalizeRemoteScope,
   resolveSyncIndexForScope,
+  shouldResetLegacyIndex,
 } from './sync/diff-engine';
 import { SyncManager, VaultAdapter } from './sync/sync-manager';
 import { msg } from './i18n';
@@ -130,13 +132,24 @@ export default class SynologySyncPlugin extends Plugin {
           : [...DEFAULT_SETTINGS.ignorePatterns],
       };
 
-      const resolved = resolveSyncIndexForScope(
-        rawData.syncIndex,
-        rawData.syncIndexScope,
-        this.settings.remotePath
-      );
-      this.syncIndex = resolved.syncIndex;
-      this.syncIndexScope = resolved.scope;
+      if (shouldResetLegacyIndex(rawData.syncIndex, rawData.syncIndexScope)) {
+        // Safely migrate pre-1.3.5 installs whose syncIndex lacked scope and may hold corrupted timestamps
+        this.syncIndex = {};
+        this.syncIndexScope = normalizeRemoteScope(this.settings.remotePath);
+        await this.saveData({
+          settings: this.settings,
+          syncIndex: {},
+          syncIndexScope: this.syncIndexScope,
+        });
+      } else {
+        const resolved = resolveSyncIndexForScope(
+          rawData.syncIndex,
+          rawData.syncIndexScope,
+          this.settings.remotePath
+        );
+        this.syncIndex = resolved.syncIndex;
+        this.syncIndexScope = resolved.scope;
+      }
     } else {
       this.settings = this.cloneDefaultSettings();
       this.syncIndex = {};
@@ -158,6 +171,20 @@ export default class SynologySyncPlugin extends Plugin {
       syncIndex: this.syncIndex,
       syncIndexScope: resolved.scope,
     });
+  }
+
+  isSyncRunning(): boolean {
+    return this.isSyncing;
+  }
+
+  async resetSyncBaseline(): Promise<boolean> {
+    if (this.isSyncing) {
+      return false;
+    }
+    this.syncIndex = {};
+    this.syncIndexScope = normalizeRemoteScope(this.settings.remotePath);
+    await this.saveSettings();
+    return true;
   }
 
   resetActiveSession() {
@@ -513,6 +540,30 @@ export default class SynologySyncPlugin extends Plugin {
 
       // 2. Compute 3-way diff
       const diff = computeDiff(localFiles, remoteFiles, effectiveIgnore, this.syncIndex);
+
+      const remoteFileCount = remoteFiles.filter(
+        (f) => !f.isdir && !isIgnored(f.path, effectiveIgnore)
+      ).length;
+      const trackedLocalCount = localFiles.filter(
+        (f) => !isIgnored(f.path, effectiveIgnore) && Boolean(this.syncIndex[f.path])
+      ).length;
+      if (
+        isSuspiciousMassLocalDeletion(
+          remoteFileCount,
+          trackedLocalCount,
+          diff.deletesLocal.length
+        )
+      ) {
+        this.setStatusBar('partial-error');
+        new Notice(
+          msg(
+            'Sync paused for safety: Synology folder is empty while your vault has local notes. To re-upload all notes cleanly, open Settings → Synology QuickSync → Reset sync baseline.',
+            '安全保护已暂停同步：群晖远端目录为空但本地仍有笔记。如需重新安全上传所有笔记，请到插件设置点击「重置同步记录」后再点同步。'
+          ),
+          12000
+        );
+        return;
+      }
 
       // 3. Execute sync
       const manager = new SyncManager(

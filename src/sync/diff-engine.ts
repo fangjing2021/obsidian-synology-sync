@@ -62,6 +62,9 @@ export function isIgnored(path: string, ignorePatterns: string[]): boolean {
   return false;
 }
 
+const LEGACY_1970_MS_UPPER_BOUND = 1e10;
+const YEAR_2000_SEC = 946684800;
+
 /**
  * Normalize millisecond Unix timestamp to integer seconds for +-2s tolerance comparison.
  * Internal contract requires all mtime values to be in milliseconds.
@@ -131,6 +134,23 @@ export function computeDiff(
       const remoteMtimeSec = toSeconds(remote.mtime);
 
       if (last) {
+        // Auto-heal unchanged <= v1.3.4 1970 NAS timestamps instead of triggering false downloads/conflicts
+        if (
+          remote.mtime > 0 &&
+          remote.mtime < LEGACY_1970_MS_UPPER_BOUND &&
+          localMtimeSec >= YEAR_2000_SEC &&
+          remote.size === last.size
+        ) {
+          result.uploads.push({
+            path,
+            action: 'upload',
+            local,
+            remote,
+            reason: 'Repair legacy 1970 remote timestamp',
+          });
+          continue;
+        }
+
         // 3-way comparison against last sync baseline
         const lastLocalMtimeSec = toSeconds(last.localMtime);
         const lastRemoteMtimeSec = toSeconds(last.remoteMtime);
@@ -215,4 +235,21 @@ export function resolveSyncIndexForScope(
     return { syncIndex: {}, scope: currentScope, reset: true };
   }
   return { syncIndex: savedIndex || {}, scope: currentScope, reset: false };
+}
+
+export function shouldResetLegacyIndex(
+  savedIndex: SyncIndex | undefined,
+  savedScope: string | undefined
+): boolean {
+  const hasEntries = Boolean(savedIndex && Object.keys(savedIndex).length > 0);
+  const hasScope = normalizeRemoteScope(savedScope).length > 0;
+  return hasEntries && !hasScope;
+}
+
+export function isSuspiciousMassLocalDeletion(
+  remoteFileCount: number,
+  trackedLocalCount: number,
+  deletesLocalCount: number
+): boolean {
+  return remoteFileCount === 0 && trackedLocalCount >= 2 && deletesLocalCount >= trackedLocalCount;
 }
