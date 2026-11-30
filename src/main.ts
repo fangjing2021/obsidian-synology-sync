@@ -290,7 +290,7 @@ export default class SynologySyncPlugin extends Plugin {
     if (!this.statusBarEl) return;
     this.lastStatusState = state;
     const clickable = state === 'error' || state === 'partial-error';
-    this.statusBarEl.style.cursor = clickable ? 'pointer' : '';
+    this.statusBarEl.setCssStyles({ cursor: clickable ? 'pointer' : '' });
     this.statusBarEl.setAttribute(
       'aria-label',
       clickable ? msg('Click to open One-click Safe Recovery', '点击打开一键安全恢复') : ''

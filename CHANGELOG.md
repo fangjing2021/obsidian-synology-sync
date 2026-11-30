@@ -2,7 +2,7 @@
 
 - **项目名称**：Synology QuickSync (`synology-quicksync`)
 - **作者**：`fang`
-- **当前版本**：`1.3.8`
+- **当前版本**：`1.3.9`
 - **群晖同步目标路径**：`/homes/username/ObsidianVault`
 
 ---
@@ -24,6 +24,11 @@
 ---
 
 ## 二、版本更新日志 (Changelog)
+
+### [1.3.9] - 2026-11-30
+- **Obsidian 官方商店自动化审核规范修复（`obsidianmd/no-static-styles-assignment`）**：
+  - 将 `RecoveryModal` 与状态栏点击手势提示中的所有直接 DOM `.style.*` 属性赋值统一迁移为 Obsidian 官方推荐的 `setCssStyles(...)` API（零新增样式文件，保持 `main.js` + `manifest.json` 极简发布产物并完全兼容 `minAppVersion: 1.6.6`）。
+  - 完整保留 `1.3.8` 的所有「一键安全恢复」、双端冲突去重归档、防冲突回弹与嵌套屏蔽能力。
 
 ### [1.3.8] - 2026-11-30
 - **真正「一键安全恢复」闭环（无需手动换远端目录，`recovery-manager.ts` / `conflict-cleaner.ts` / `settings-tab.ts` / `main.ts`）**：

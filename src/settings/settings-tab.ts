@@ -283,8 +283,10 @@ export class RecoveryModal extends Modal {
     this.contentEl.createEl('p', { text: introText });
 
     const detailsEl = this.contentEl.createEl('details');
-    detailsEl.style.marginTop = '12px';
-    detailsEl.style.marginBottom = '16px';
+    detailsEl.setCssStyles({
+      marginTop: '12px',
+      marginBottom: '16px',
+    });
 
     const summaryEl = detailsEl.createEl('summary', {
       text: msg(
@@ -292,8 +294,10 @@ export class RecoveryModal extends Modal {
         '高级：以当前设备为准重整云端目录（一般无需开启）'
       ),
     });
-    summaryEl.style.cursor = 'pointer';
-    summaryEl.style.color = 'var(--text-muted)';
+    summaryEl.setCssStyles({
+      cursor: 'pointer',
+      color: 'var(--text-muted)',
+    });
 
     const advancedHintEl = detailsEl.createEl('p', {
       text: msg(
@@ -301,16 +305,20 @@ export class RecoveryModal extends Modal {
         '仅在您确认当前这台设备上的笔记最全时开启：群晖原目录旧文件会完整移入 .syno-recovery-backups/ 留底（无需手动换远端目录），再按本机重建纯净基线。'
       ),
     });
-    advancedHintEl.style.display = 'none';
-    advancedHintEl.style.padding = '8px 12px';
-    advancedHintEl.style.marginTop = '8px';
-    advancedHintEl.style.borderRadius = '6px';
-    advancedHintEl.style.border = '1px solid var(--text-warning)';
-    advancedHintEl.style.color = 'var(--text-warning)';
+    advancedHintEl.setCssStyles({
+      display: 'none',
+      padding: '8px 12px',
+      marginTop: '8px',
+      borderRadius: '6px',
+      border: '1px solid var(--text-warning)',
+      color: 'var(--text-warning)',
+    });
 
     let confirmBtnEl!: ButtonComponent;
     const syncButtonState = () => {
-      advancedHintEl.style.display = this.rebuildRemote ? 'block' : 'none';
+      advancedHintEl.setCssStyles({
+        display: this.rebuildRemote ? 'block' : 'none',
+      });
       if (!confirmBtnEl) return;
       if (this.rebuildRemote) {
         confirmBtnEl
