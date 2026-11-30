@@ -12,8 +12,9 @@ import {
   LocalFileItem,
   SyncIndex,
   RemoteFileItem,
+  RecoveryMode,
 } from './types';
-import { SynologySyncSettingTab } from './settings/settings-tab';
+import { RecoveryModal, SynologySyncSettingTab } from './settings/settings-tab';
 import { QuickConnectResolver, ServRequestItem } from './syno/qc-resolver';
 import {
   SynologyApiClient,
@@ -25,9 +26,27 @@ import {
   isIgnored,
   isSuspiciousMassLocalDeletion,
   normalizeRemoteScope,
+  RECOVERY_SYSTEM_IGNORE_PATTERNS,
   resolveSyncIndexForScope,
   shouldResetLegacyIndex,
 } from './sync/diff-engine';
+import {
+  isConflictFilePath,
+  LocalConflictCleanupPlan,
+  partitionRemoteConflicts,
+  planLocalConflictCleanup,
+} from './sync/conflict-cleaner';
+import {
+  archiveRemoteConflicts,
+  archiveRemoteTopLevelForRebuild,
+  classifyPeerFilesOnRemoteRebuild,
+  filterStaleRemoteConflicts,
+  formatBackupTimestamp,
+  generateRecoveryEpoch,
+  readRecoveryMeta,
+  reconcileBaselineFreeDiff,
+  writeRecoveryMeta,
+} from './sync/recovery-manager';
 import { SyncManager, VaultAdapter } from './sync/sync-manager';
 import { msg } from './i18n';
 
@@ -35,16 +54,21 @@ interface PersistedPluginData {
   settings?: Partial<SynoSyncSettings>;
   syncIndex?: SyncIndex;
   syncIndexScope?: string;
+  lastSeenRecoveryEpoch?: string;
 }
 
 export default class SynologySyncPlugin extends Plugin {
   settings: SynoSyncSettings = this.cloneDefaultSettings();
   syncIndex: SyncIndex = {};
   private syncIndexScope: string = '';
+  private lastSeenRecoveryEpoch: string = '';
   private statusBarEl!: HTMLElement;
+  private lastStatusState: 'idle' | 'syncing' | 'error' | 'offline' | 'partial-error' = 'idle';
   private isSyncing: boolean = false;
   private syncIntervalId: number | null = null;
   private activeClient: SynologyApiClient | null = null;
+  private hasPromptedConflictRecovery: boolean = false;
+  private hasPromptedStaleClientWarning: boolean = false;
 
   private cloneDefaultSettings(): SynoSyncSettings {
     return {
@@ -59,8 +83,13 @@ export default class SynologySyncPlugin extends Plugin {
     // 1. Register Setting Tab
     this.addSettingTab(new SynologySyncSettingTab(this.app, this));
 
-    // 2. Register Status Bar Item
+    // 2. Register Status Bar Item (clickable in error states to launch recovery)
     this.statusBarEl = this.addStatusBarItem();
+    this.statusBarEl.addEventListener('click', () => {
+      if (this.lastStatusState === 'error' || this.lastStatusState === 'partial-error') {
+        this.openRecoveryModal();
+      }
+    });
     this.setStatusBar('idle');
 
     // 3. Register Ribbon Icon
@@ -93,14 +122,23 @@ export default class SynologySyncPlugin extends Plugin {
       },
     });
 
-    // 6. Auto sync on startup using official onLayoutReady hook
+    // 6. Register One-click Safe Recovery Command
+    this.addCommand({
+      id: 'repair-recover-sync',
+      name: msg('Repair and recover sync', '一键安全恢复同步'),
+      callback: () => {
+        this.openRecoveryModal();
+      },
+    });
+
+    // 7. Auto sync on startup using official onLayoutReady hook
     this.app.workspace.onLayoutReady(() => {
       if (this.settings.autoSyncOnStartup) {
         this.runSync().catch(console.error);
       }
     });
 
-    // 7. Setup periodic interval sync
+    // 8. Setup periodic interval sync
     this.setupSyncInterval();
   }
 
@@ -131,6 +169,8 @@ export default class SynologySyncPlugin extends Plugin {
           ? [...rawSettings.ignorePatterns]
           : [...DEFAULT_SETTINGS.ignorePatterns],
       };
+      this.lastSeenRecoveryEpoch =
+        typeof rawData.lastSeenRecoveryEpoch === 'string' ? rawData.lastSeenRecoveryEpoch : '';
 
       if (shouldResetLegacyIndex(rawData.syncIndex, rawData.syncIndexScope)) {
         // Safely migrate pre-1.3.5 installs whose syncIndex lacked scope and may hold corrupted timestamps
@@ -140,6 +180,7 @@ export default class SynologySyncPlugin extends Plugin {
           settings: this.settings,
           syncIndex: {},
           syncIndexScope: this.syncIndexScope,
+          lastSeenRecoveryEpoch: this.lastSeenRecoveryEpoch,
         });
       } else {
         const resolved = resolveSyncIndexForScope(
@@ -154,6 +195,7 @@ export default class SynologySyncPlugin extends Plugin {
       this.settings = this.cloneDefaultSettings();
       this.syncIndex = {};
       this.syncIndexScope = normalizeRemoteScope(this.settings.remotePath);
+      this.lastSeenRecoveryEpoch = '';
     }
   }
 
@@ -170,6 +212,7 @@ export default class SynologySyncPlugin extends Plugin {
       settings: this.settings,
       syncIndex: this.syncIndex,
       syncIndexScope: resolved.scope,
+      lastSeenRecoveryEpoch: this.lastSeenRecoveryEpoch,
     });
   }
 
@@ -177,14 +220,46 @@ export default class SynologySyncPlugin extends Plugin {
     return this.isSyncing;
   }
 
-  async resetSyncBaseline(): Promise<boolean> {
+  private getEffectiveIgnorePatterns(): string[] {
+    return [
+      ...(this.settings.ignorePatterns || []),
+      `${this.app.vault.configDir}/**`,
+      ...RECOVERY_SYSTEM_IGNORE_PATTERNS,
+    ];
+  }
+
+  countLocalConflictFiles(): number {
+    const ignore = this.getEffectiveIgnorePatterns();
+    return this.getLocalFiles().filter(
+      (f) => !isIgnored(f.path, ignore) && isConflictFilePath(f.path)
+    ).length;
+  }
+
+  openRecoveryModal(): void {
     if (this.isSyncing) {
-      return false;
+      new Notice(
+        msg(
+          'Sync or recovery is currently running. Please wait until it finishes.',
+          '当前正在同步或恢复中，请等待本次操作结束后再试。'
+        )
+      );
+      return;
     }
-    this.syncIndex = {};
-    this.syncIndexScope = normalizeRemoteScope(this.settings.remotePath);
-    await this.saveSettings();
-    return true;
+    new RecoveryModal(this.app, this).open();
+  }
+
+  showRecoveryNotice(message: string, duration = 12000): void {
+    const fragment = createFragment();
+    fragment.createSpan({ text: `${message} ` });
+    const btn = fragment.createEl('button', {
+      text: msg('Safe recovery', '一键安全恢复'),
+      cls: 'mod-cta',
+    });
+    const notice = new Notice(fragment, duration);
+    btn.addEventListener('click', () => {
+      notice.hide();
+      this.openRecoveryModal();
+    });
   }
 
   resetActiveSession() {
@@ -213,6 +288,14 @@ export default class SynologySyncPlugin extends Plugin {
     text?: string
   ) {
     if (!this.statusBarEl) return;
+    this.lastStatusState = state;
+    const clickable = state === 'error' || state === 'partial-error';
+    this.statusBarEl.style.cursor = clickable ? 'pointer' : '';
+    this.statusBarEl.setAttribute(
+      'aria-label',
+      clickable ? msg('Click to open One-click Safe Recovery', '点击打开一键安全恢复') : ''
+    );
+
     if (state === 'idle') {
       this.statusBarEl.setText(text ? `✓ Syno: ${text}` : '✓ Syno: Idle');
     } else if (state === 'syncing') {
@@ -225,6 +308,7 @@ export default class SynologySyncPlugin extends Plugin {
       this.statusBarEl.setText('');
     }
   }
+
 
   private parseJsonResponse(res: { text?: string; json?: unknown }): unknown {
     if (typeof res.text === 'string' && res.text.trim()) {
@@ -443,12 +527,7 @@ export default class SynologySyncPlugin extends Plugin {
     }
   }
 
-  async runSync(): Promise<void> {
-    if (this.isSyncing) {
-      new Notice(msg('Sync is already in progress.', '同步正在进行中，请稍候。'));
-      return;
-    }
-
+  private validateSettingsConfigured(): boolean {
     if (!this.settings.quickConnectId && !this.settings.lanAddress) {
       new Notice(
         msg(
@@ -456,7 +535,7 @@ export default class SynologySyncPlugin extends Plugin {
           '请先在设置中填写 QuickConnect ID 或局域网地址。'
         )
       );
-      return;
+      return false;
     }
     if (!this.settings.account || !this.settings.password) {
       new Notice(
@@ -465,7 +544,7 @@ export default class SynologySyncPlugin extends Plugin {
           '请先在设置中填写群晖 DSM 账号和密码。'
         )
       );
-      return;
+      return false;
     }
     if (!this.settings.remotePath) {
       new Notice(
@@ -474,9 +553,12 @@ export default class SynologySyncPlugin extends Plugin {
           '请先在设置中配置群晖远端目录路径。'
         )
       );
-      return;
+      return false;
     }
+    return true;
+  }
 
+  private ensureScopeAligned(): void {
     const scopeCheck = resolveSyncIndexForScope(
       this.syncIndex,
       this.syncIndexScope,
@@ -494,22 +576,31 @@ export default class SynologySyncPlugin extends Plugin {
     } else if (!this.syncIndexScope) {
       this.syncIndexScope = scopeCheck.scope;
     }
+  }
 
-    this.isSyncing = true;
-    this.setStatusBar('syncing');
+  private async fetchRemoteFilesWithSessionFallback(
+    effectiveIgnore: string[]
+  ): Promise<{ client: SynologyApiClient; remoteFiles: RemoteFileItem[] }> {
+    let client = await this.getAuthenticatedClient();
+    const shouldIgnoreRemote = (relPath: string, isdir: boolean) =>
+      isIgnored(isdir ? `${relPath}/` : relPath, effectiveIgnore);
 
     try {
-      let client = await this.getAuthenticatedClient();
-      const effectiveIgnore = [
-        ...(this.settings.ignorePatterns || []),
-        `${this.app.vault.configDir}/**`,
-      ];
-      const shouldIgnoreRemote = (relPath: string, isdir: boolean) =>
-        isIgnored(isdir ? `${relPath}/` : relPath, effectiveIgnore);
-
-      let remoteFiles: RemoteFileItem[];
-      try {
-        remoteFiles = await client.listFiles(
+      const remoteFiles = await client.listFiles(
+        this.settings.remotePath,
+        undefined,
+        0,
+        new Set<string>(),
+        '',
+        shouldIgnoreRemote
+      );
+      return { client, remoteFiles };
+    } catch (err: unknown) {
+      // Fallback: if session still fails with expired code (105/106/107/119), rebuild client and retry once
+      if (isSessionExpiredError(err)) {
+        this.activeClient = null;
+        client = await this.getAuthenticatedClient();
+        const remoteFiles = await client.listFiles(
           this.settings.remotePath,
           undefined,
           0,
@@ -517,35 +608,320 @@ export default class SynologySyncPlugin extends Plugin {
           '',
           shouldIgnoreRemote
         );
-      } catch (err: unknown) {
-        // Fallback: if session still fails with expired code (105/106/107/119), rebuild client and retry once
-        if (isSessionExpiredError(err)) {
-          this.activeClient = null;
-          client = await this.getAuthenticatedClient();
-          remoteFiles = await client.listFiles(
-            this.settings.remotePath,
-            undefined,
-            0,
-            new Set<string>(),
-            '',
-            shouldIgnoreRemote
+        return { client, remoteFiles };
+      }
+      throw err;
+    }
+  }
+
+  private async executeLocalConflictCleanup(
+    vaultAdapter: VaultAdapter,
+    effectiveIgnore: string[],
+    remoteBasePaths: Set<string>
+  ): Promise<{ plan: LocalConflictCleanupPlan; trashedCount: number }> {
+    const nonIgnoredLocal = this.getLocalFiles().filter((f) => !isIgnored(f.path, effectiveIgnore));
+    const plan = await planLocalConflictCleanup(nonIgnoredLocal, remoteBasePaths, (p) =>
+      vaultAdapter.readBinary(p)
+    );
+    let trashedCount = 0;
+    for (const trashPath of plan.trashPaths) {
+      await vaultAdapter.deleteFile(trashPath);
+      trashedCount++;
+    }
+    return { plan, trashedCount };
+  }
+
+  private pruneZombieIndexEntries(
+    updatedIndex: SyncIndex,
+    remoteFiles: RemoteFileItem[],
+    errorPaths: string[]
+  ): SyncIndex {
+    const postLocalFiles = this.getLocalFiles();
+    const activePaths = new Set<string>([
+      ...postLocalFiles.map((f) => f.path),
+      ...remoteFiles.filter((f) => !f.isdir).map((f) => f.path),
+      ...errorPaths,
+    ]);
+    for (const key of Object.keys(updatedIndex)) {
+      if (!activePaths.has(key)) {
+        delete updatedIndex[key];
+      }
+    }
+    return updatedIndex;
+  }
+
+  async runSafeRecovery(options?: { mode?: RecoveryMode }): Promise<void> {
+    if (this.isSyncing) {
+      new Notice(
+        msg(
+          'Sync or recovery is already in progress.',
+          '当前正在同步或恢复中，请稍候。'
+        )
+      );
+      return;
+    }
+    if (!this.validateSettingsConfigured()) return;
+
+    const mode: RecoveryMode = options?.mode ?? 'align';
+    this.ensureScopeAligned();
+
+    this.isSyncing = true;
+    this.setStatusBar('syncing');
+
+    const effectiveIgnore = this.getEffectiveIgnorePatterns();
+    const vaultAdapter = this.getVaultAdapter();
+    const cleanedConflictsAt = Date.now();
+    const backupRunName = formatBackupTimestamp(cleanedConflictsAt);
+
+    try {
+      new Notice(
+        msg(
+          'Connecting to Synology NAS and scanning files for safe recovery...',
+          '正在连接群晖 NAS 并安全扫描双端文件...'
+        )
+      );
+
+      // Step 1: Reset cached connection first & verify reachability before mutating syncIndex
+      this.resetActiveSession();
+      let { client, remoteFiles } = await this.fetchRemoteFilesWithSessionFallback(effectiveIgnore);
+
+      // Step 2: Deduplicate & safely isolate both local (.trash) and remote (CopyMove backup) conflicts
+      const localBeforeCleanup = this.getLocalFiles().filter(
+        (f) => !isIgnored(f.path, effectiveIgnore)
+      );
+      const localBasePaths = new Set<string>(
+        localBeforeCleanup.filter((f) => !isConflictFilePath(f.path)).map((f) => f.path)
+      );
+      const remotePart = partitionRemoteConflicts(remoteFiles, localBasePaths);
+
+      const { plan, trashedCount } = await this.executeLocalConflictCleanup(
+        vaultAdapter,
+        effectiveIgnore,
+        remotePart.remoteBasePaths
+      );
+      const movedRemoteConflictsCount = await archiveRemoteConflicts(
+        client,
+        this.settings.remotePath,
+        remotePart.archivable,
+        backupRunName
+      );
+
+      // Step 3: Optional in-place remote snapshot archive when rebuilding from current device
+      let movedRebuildCount = 0;
+      if (mode === 'rebuild') {
+        const alreadyMovedPaths = new Set(
+          remotePart.archivable.map((f) => f.fullRemotePath)
+        );
+        movedRebuildCount = await archiveRemoteTopLevelForRebuild(
+          client,
+          this.settings.remotePath,
+          remoteFiles,
+          backupRunName,
+          [this.app.vault.configDir],
+          alreadyMovedPaths
+        );
+      }
+
+      // Refresh remote listing only when remote files were actually moved
+      if (movedRemoteConflictsCount > 0 || movedRebuildCount > 0) {
+        remoteFiles = (await this.fetchRemoteFilesWithSessionFallback(effectiveIgnore)).remoteFiles;
+      }
+
+      // Step 4: Baselineless content-verified reconciliation (0 silent overwrites; repairs 1970 mtimes)
+      const localFiles = this.getLocalFiles();
+      const rawDiff = computeDiff(localFiles, remoteFiles, effectiveIgnore, {});
+      const seedIndex: SyncIndex = {};
+      const safeDiff = await reconcileBaselineFreeDiff(
+        rawDiff,
+        client,
+        vaultAdapter,
+        seedIndex
+      );
+
+      const manager = new SyncManager(
+        client,
+        vaultAdapter,
+        this.settings.remotePath,
+        seedIndex
+      );
+      const report = await manager.executeSync(safeDiff, async (snapshot) => {
+        this.syncIndex = snapshot;
+        await this.saveSettings();
+      });
+
+      // Step 5: Publish recovery epoch marker to coordinate peers & persist clean baseline
+      const nextEpoch = generateRecoveryEpoch(cleanedConflictsAt);
+      try {
+        await writeRecoveryMeta(client, this.settings.remotePath, {
+          recoveryEpoch: nextEpoch,
+          mode,
+          cleanedConflictsAt,
+        });
+        this.lastSeenRecoveryEpoch = nextEpoch;
+      } catch (metaErr: unknown) {
+        report.errors.push({
+          path: '.syno-sync-meta.json',
+          error: metaErr instanceof Error ? metaErr.message : String(metaErr),
+        });
+      }
+
+      if (report.updatedIndex) {
+        this.syncIndex = this.pruneZombieIndexEntries(
+          report.updatedIndex,
+          remoteFiles,
+          report.errors.map((e) => e.path)
+        );
+        await this.saveSettings();
+      }
+
+      if (report.errors.length > 0) {
+        this.setStatusBar('partial-error');
+        const firstErr = report.errors[0] ? ` (${report.errors[0].error})` : '';
+        this.showRecoveryNotice(
+          msg(
+            `Recovery completed with ${report.errors.length} error(s): ↑${report.uploadedCount} ↓${report.downloadedCount} ⚡${report.conflictCount}.${firstErr}`,
+            `安全恢复完成（部分失败 ${report.errors.length} 项）：清理本机冲突 ${trashedCount} 个，归档群晖冲突 ${movedRemoteConflictsCount} 个，↑${report.uploadedCount} ↓${report.downloadedCount} ⚡${report.conflictCount}。${firstErr}`
+          )
+        );
+        console.warn('[SynologySync] Safe recovery completed with errors:', report.errors);
+      } else {
+        this.hasPromptedConflictRecovery = true;
+        this.setStatusBar('idle', 'Synced');
+        const diffHintEn =
+          plan.diffBasePaths.length > 0
+            ? ` Historical diffs backed up in .trash & .syno-recovery-backups/${backupRunName}/ for: ${plan.diffBasePaths.slice(0, 3).join(', ')}${plan.diffBasePaths.length > 3 ? '...' : ''}.`
+            : '';
+        const diffHintZh =
+          plan.diffBasePaths.length > 0
+            ? ` 其中 ${plan.diffBasePaths.length} 篇含差异版本（${plan.diffBasePaths.slice(0, 3).join('、')}${plan.diffBasePaths.length > 3 ? ' 等' : ''}）已备留至本地回收站及群晖 .syno-recovery-backups/${backupRunName}/。`
+            : '';
+        const rebuildHintEn =
+          mode === 'rebuild' && movedRebuildCount > 0
+            ? ` Archived ${movedRebuildCount} remote root items.`
+            : '';
+        const rebuildHintZh =
+          mode === 'rebuild' && movedRebuildCount > 0
+            ? `，已归档原云端顶层项 ${movedRebuildCount} 个`
+            : '';
+
+        new Notice(
+          msg(
+            `✓ Recovery complete: cleaned ${trashedCount} local & ${movedRemoteConflictsCount} remote conflicts${rebuildHintEn}. Synced ↑${report.uploadedCount} ↓${report.downloadedCount} ⚡${report.conflictCount}.${diffHintEn}`,
+            `✓ 一键安全恢复完成：清理本机冲突 ${trashedCount} 个、归档群晖冲突 ${movedRemoteConflictsCount} 个${rebuildHintZh}，同步 ↑${report.uploadedCount} ↓${report.downloadedCount} ⚡${report.conflictCount}。${diffHintZh}`
+          ),
+          12000
+        );
+      }
+    } catch (e: unknown) {
+      this.setStatusBar('error');
+      this.activeClient = null;
+      const errMsg = e instanceof Error ? e.message : String(e);
+      this.showRecoveryNotice(
+        msg(
+          `Safe recovery paused (existing sync index kept intact): ${errMsg}`,
+          `安全恢复未能连上群晖（原有同步记录已完整保留）：${errMsg}`
+        )
+      );
+      console.error('[SynologySync] Safe recovery failed:', e);
+    } finally {
+      this.isSyncing = false;
+    }
+  }
+
+  async runSync(): Promise<void> {
+    if (this.isSyncing) {
+      new Notice(msg('Sync is already in progress.', '同步正在进行中，请稍候。'));
+      return;
+    }
+    if (!this.validateSettingsConfigured()) return;
+
+    this.ensureScopeAligned();
+    this.isSyncing = true;
+    this.setStatusBar('syncing');
+
+    const effectiveIgnore = this.getEffectiveIgnorePatterns();
+    const vaultAdapter = this.getVaultAdapter();
+
+    try {
+      const { client, remoteFiles } = await this.fetchRemoteFilesWithSessionFallback(effectiveIgnore);
+
+      // Check recovery epoch coordinate file so peer recoveries cleanly converge this device too
+      const remoteMeta = await readRecoveryMeta(client, this.settings.remotePath);
+      let localFiles = this.getLocalFiles();
+      let baselineForDiff: SyncIndex = this.syncIndex;
+      let forceContentReconcile = false;
+      let peerTrashedConflicts = 0;
+      let peerTrashedStaleNotes = 0;
+
+      if (remoteMeta && remoteMeta.recoveryEpoch !== this.lastSeenRecoveryEpoch) {
+        const remoteBasePaths = partitionRemoteConflicts(remoteFiles, new Set()).remoteBasePaths;
+        const { plan, trashedCount } = await this.executeLocalConflictCleanup(
+          vaultAdapter,
+          effectiveIgnore,
+          remoteBasePaths
+        );
+        peerTrashedConflicts = trashedCount;
+
+        if (trashedCount > 0) {
+          const updatedBaseline = { ...baselineForDiff };
+          for (const trashedPath of plan.trashPaths) {
+            delete updatedBaseline[trashedPath];
+          }
+          baselineForDiff = updatedBaseline;
+          localFiles = this.getLocalFiles();
+        }
+
+        if (remoteMeta.mode === 'rebuild') {
+          const { trashPaths } = classifyPeerFilesOnRemoteRebuild(
+            localFiles,
+            remoteFiles,
+            effectiveIgnore,
+            baselineForDiff
           );
-        } else {
-          throw err;
+          for (const stalePath of trashPaths) {
+            await vaultAdapter.deleteFile(stalePath);
+            peerTrashedStaleNotes++;
+          }
+          if (peerTrashedStaleNotes > 0) {
+            localFiles = this.getLocalFiles();
+          }
+          baselineForDiff = {};
+          forceContentReconcile = true;
         }
       }
 
-      // 1. Fetch local files
-      const localFiles = this.getLocalFiles();
+      // Guard against stale conflict copies re-uploaded by un-updated <= v1.3.7 devices
+      const { filteredRemoteFiles, rejectedPaths } = filterStaleRemoteConflicts(
+        remoteFiles,
+        localFiles,
+        baselineForDiff,
+        remoteMeta?.cleanedConflictsAt
+      );
+      if (rejectedPaths.length > 0 && !this.hasPromptedStaleClientWarning) {
+        this.hasPromptedStaleClientWarning = true;
+        new Notice(
+          msg(
+            `Blocked ${rejectedPaths.length} legacy conflict copies uploaded by an older device. Please update that device's plugin to v1.3.8+.`,
+            `已自动拦截 ${rejectedPaths.length} 个由旧版设备重新上传的历史冲突副本，建议将该设备插件升级至 v1.3.8+。`
+          ),
+          10000
+        );
+      }
 
-      // 2. Compute 3-way diff
-      const diff = computeDiff(localFiles, remoteFiles, effectiveIgnore, this.syncIndex);
+      // Compute diff (with optional safe baselineless content check after peer rebuild)
+      let diff = computeDiff(localFiles, filteredRemoteFiles, effectiveIgnore, baselineForDiff);
+      let managerIndex: SyncIndex = baselineForDiff;
+      if (forceContentReconcile) {
+        const seedIndex: SyncIndex = {};
+        diff = await reconcileBaselineFreeDiff(diff, client, vaultAdapter, seedIndex);
+        managerIndex = seedIndex;
+      }
 
-      const remoteFileCount = remoteFiles.filter(
+      const remoteFileCount = filteredRemoteFiles.filter(
         (f) => !f.isdir && !isIgnored(f.path, effectiveIgnore)
       ).length;
       const trackedLocalCount = localFiles.filter(
-        (f) => !isIgnored(f.path, effectiveIgnore) && Boolean(this.syncIndex[f.path])
+        (f) => !isIgnored(f.path, effectiveIgnore) && Boolean(baselineForDiff[f.path])
       ).length;
       if (
         isSuspiciousMassLocalDeletion(
@@ -555,50 +931,57 @@ export default class SynologySyncPlugin extends Plugin {
         )
       ) {
         this.setStatusBar('partial-error');
-        new Notice(
+        this.showRecoveryNotice(
           msg(
-            'Sync paused for safety: Synology folder is empty while your vault has local notes. To re-upload all notes cleanly, open Settings → Synology QuickSync → Reset sync baseline.',
-            '安全保护已暂停同步：群晖远端目录为空但本地仍有笔记。如需重新安全上传所有笔记，请到插件设置点击「重置同步记录」后再点同步。'
+            'Sync paused for safety: Synology folder is empty while your vault has local notes.',
+            '安全保护已暂停同步：群晖远端目录为空但本地仍有笔记，请点击安全恢复重新对齐或上传。'
           ),
-          12000
+          14000
         );
         return;
       }
 
-      // 3. Execute sync
+      // Execute sync
       const manager = new SyncManager(
         client,
-        this.getVaultAdapter(),
+        vaultAdapter,
         this.settings.remotePath,
-        this.syncIndex
+        managerIndex
       );
       const report = await manager.executeSync(diff);
 
-      // 4. Clean zombie index entries (deleted on both sides) & persist syncIndex
+      // Clean zombie index entries (deleted on both sides) & persist syncIndex
       if (report.updatedIndex) {
-        const activePaths = new Set<string>([
-          ...localFiles.map((f) => f.path),
-          ...remoteFiles.filter((f) => !f.isdir).map((f) => f.path),
-          ...report.errors.map((e) => e.path),
-        ]);
-        for (const key of Object.keys(report.updatedIndex)) {
-          if (!activePaths.has(key)) {
-            delete report.updatedIndex[key];
-          }
+        this.syncIndex = this.pruneZombieIndexEntries(
+          report.updatedIndex,
+          filteredRemoteFiles,
+          report.errors.map((e) => e.path)
+        );
+        if (remoteMeta && report.errors.length === 0) {
+          this.lastSeenRecoveryEpoch = remoteMeta.recoveryEpoch;
         }
-        this.syncIndex = report.updatedIndex;
         await this.saveSettings();
+      }
+
+      if (peerTrashedConflicts > 0 || peerTrashedStaleNotes > 0) {
+        new Notice(
+          msg(
+            `Aligned with recent recovery on another device: moved ${peerTrashedConflicts} redundant conflict copies and ${peerTrashedStaleNotes} removed notes to .trash.`,
+            `检测到其他设备已完成恢复：已自动将本机 ${peerTrashedConflicts} 个历史冲突副本与 ${peerTrashedStaleNotes} 篇已移除旧笔记安全移入回收站。`
+          ),
+          10000
+        );
       }
 
       if (report.errors.length > 0) {
         this.setStatusBar('partial-error');
         const firstErr = report.errors[0] ? ` (${report.errors[0].error})` : '';
-        new Notice(
+        this.showRecoveryNotice(
           msg(
             `Sync finished with errors: ↑${report.uploadedCount} ↓${report.downloadedCount} ⚡${report.conflictCount} 🗑️${report.deletedRemoteCount + report.deletedLocalCount} ❌${report.errors.length} failed.${firstErr}`,
             `同步完成（部分失败）：↑${report.uploadedCount} ↓${report.downloadedCount} ⚡${report.conflictCount} 🗑️${report.deletedRemoteCount + report.deletedLocalCount} ❌${report.errors.length} 项失败。${firstErr}`
           ),
-          10000
+          12000
         );
         console.warn('[SynologySync] Sync completed with errors:', report.errors);
       } else {
@@ -609,11 +992,30 @@ export default class SynologySyncPlugin extends Plugin {
             `同步完成：↑${report.uploadedCount} ↓${report.downloadedCount} ⚡${report.conflictCount} 🗑️${report.deletedRemoteCount + report.deletedLocalCount}`
           )
         );
+
+        // Single-session gentle prompt if legacy conflict accumulation (>= 5) is present
+        if (!this.hasPromptedConflictRecovery) {
+          const postLocalConflicts = this.countLocalConflictFiles();
+          const remoteConflictCount = filteredRemoteFiles.filter(
+            (f) => !f.isdir && !isIgnored(f.path, effectiveIgnore) && isConflictFilePath(f.path)
+          ).length;
+          const totalLegacyConflicts = Math.max(postLocalConflicts, remoteConflictCount);
+          if (totalLegacyConflicts >= 5) {
+            this.hasPromptedConflictRecovery = true;
+            this.showRecoveryNotice(
+              msg(
+                `Found ${totalLegacyConflicts} legacy conflict copies in your vault.`,
+                `检测到库中残留 ${totalLegacyConflicts} 个历史冲突副本，可一键自动去重整理。`
+              ),
+              14000
+            );
+          }
+        }
       }
     } catch (e: unknown) {
       this.setStatusBar('error');
       const errMsg = e instanceof Error ? e.message : String(e);
-      new Notice(msg(`Sync failed: ${errMsg}`, `同步失败：${errMsg}`));
+      this.showRecoveryNotice(msg(`Sync failed: ${errMsg}`, `同步失败：${errMsg}`));
       console.error('[SynologySync]', e);
       // Reset cached client so next sync re-probes network route
       this.activeClient = null;
@@ -622,3 +1024,4 @@ export default class SynologySyncPlugin extends Plugin {
     }
   }
 }
+

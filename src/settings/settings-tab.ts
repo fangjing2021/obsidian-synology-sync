@@ -1,4 +1,13 @@
-import { App, Modal, PluginSettingTab, Setting, Notice, Debouncer, debounce } from 'obsidian';
+import {
+  App,
+  ButtonComponent,
+  Modal,
+  PluginSettingTab,
+  Setting,
+  Notice,
+  Debouncer,
+  debounce,
+} from 'obsidian';
 import type SynologySyncPlugin from '../main';
 import { msg } from '../i18n';
 
@@ -230,63 +239,106 @@ export class SynologySyncSettingTab extends PluginSettingTab {
       });
 
     new Setting(containerEl)
-      .setName(msg('Reset sync baseline', '重置同步记录'))
+      .setName(msg('One-click safe recovery', '异常一键安全恢复'))
       .setDesc(
         msg(
-          'Clear only the local sync index cache without deleting any local notes, NAS files, or login settings.',
-          '仅清空本设备的本地同步记录缓存，不会删除任何本地笔记、群晖文件或账号配置，可用于异常状态后重新对齐。'
+          'Reconnect to your NAS, deduplicate local and remote conflict copies, verify file contents, and rebuild the sync baseline cleanly without changing remote folders.',
+          '自动重连群晖、去重清理本机与群晖端冲突副本，并在核对内容后完成安全对齐与基线重建，无需手动修改远端目录。'
         )
       )
       .addButton((btn) =>
-        btn.setButtonText(msg('Reset sync baseline', '重置同步记录')).onClick(() => {
-          if (this.plugin.isSyncRunning()) {
-            new Notice(
-              msg(
-                'Sync is currently running. Please wait until it finishes before resetting.',
-                '当前正在同步中，请等待本次同步结束后再点击重置。'
-              )
-            );
-            return;
-          }
-          new ResetSyncBaselineModal(this.app, async () => {
-            const ok = await this.plugin.resetSyncBaseline();
-            if (ok) {
-              new Notice(
-                msg(
-                  '✓ Sync baseline reset. Tap Sync to re-compare files cleanly.',
-                  '✓ 已重置同步记录，下次同步将重新安全比对两端文件。'
-                )
-              );
-            } else {
-              new Notice(
-                msg(
-                  'Sync is currently running. Please wait until it finishes before resetting.',
-                  '当前正在同步中，请等待本次同步结束后再点击重置。'
-                )
-              );
-            }
-          }).open();
-        })
+        btn
+          .setButtonText(msg('Safe recovery', '一键安全恢复'))
+          .onClick(() => {
+            this.plugin.openRecoveryModal();
+          })
       );
   }
 }
 
-class ResetSyncBaselineModal extends Modal {
-  private onConfirm: () => Promise<void> | void;
+export class RecoveryModal extends Modal {
+  private plugin: SynologySyncPlugin;
+  private rebuildRemote: boolean = false;
 
-  constructor(app: App, onConfirm: () => Promise<void> | void) {
+  constructor(app: App, plugin: SynologySyncPlugin) {
     super(app);
-    this.onConfirm = onConfirm;
+    this.plugin = plugin;
   }
 
   onOpen(): void {
-    this.setTitle(msg('Reset sync baseline?', '确认重置同步记录？'));
-    this.contentEl.createEl('p', {
+    this.setTitle(msg('One-click safe recovery', '一键安全恢复同步'));
+
+    const localConflicts = this.plugin.countLocalConflictFiles();
+    const introText =
+      localConflicts > 0
+        ? msg(
+            `Detected ${localConflicts} conflict copies in this vault. Recovery will reconnect to your Synology NAS, deduplicate local and remote conflict copies (moving local copies to .trash and archiving remote copies to .syno-recovery-backups), verify file contents, and finish syncing without losing modified notes.`,
+            `当前本机已扫描到 ${localConflicts} 个冲突副本。恢复流程会自动重连群晖、对本机与 NAS 端冲突副本智能去重（本地移入回收站 .trash，群晖端自动归档至 .syno-recovery-backups 留底），核对文件内容后完成安全对齐，绝不覆盖丢失任何修改。`
+          )
+        : msg(
+            'Recovery will reset stale sessions, verify NAS reachability before touching local state, archive any remote conflict copies into .syno-recovery-backups, verify file contents, and rebuild a clean sync baseline.',
+            '恢复流程将强制重置连接、核验群晖可达（断网绝不清空现有记录），自动扫描归档远端历史冲突副本，核对文件内容后重建同步记录并完成对齐。'
+          );
+
+    this.contentEl.createEl('p', { text: introText });
+
+    const detailsEl = this.contentEl.createEl('details');
+    detailsEl.style.marginTop = '12px';
+    detailsEl.style.marginBottom = '16px';
+
+    const summaryEl = detailsEl.createEl('summary', {
       text: msg(
-        'This clears only the local sync comparison cache. Your local notes, Synology NAS files, and login settings will NOT be deleted. On the next sync, files will be compared cleanly by modification time (if the same file differs on both sides, the newer version is kept).',
-        '此操作仅清空本机插件记录的同步对照缓存，不会删除任何本地笔记、群晖端文件，也不会清除账号密码与路径设置。下次同步时将重新按修改时间比对两端文件（若同一文件两端内容不同，将保留修改时间较新的一端）。'
+        'Advanced: Rebuild NAS folder from this device (usually unnecessary)',
+        '高级：以当前设备为准重整云端目录（一般无需开启）'
       ),
     });
+    summaryEl.style.cursor = 'pointer';
+    summaryEl.style.color = 'var(--text-muted)';
+
+    const advancedHintEl = detailsEl.createEl('p', {
+      text: msg(
+        'Only enable this on your primary device with the most complete notes. Existing NAS contents are safely archived to .syno-recovery-backups/ before rebuilding cleanly from this device.',
+        '仅在您确认当前这台设备上的笔记最全时开启：群晖原目录旧文件会完整移入 .syno-recovery-backups/ 留底（无需手动换远端目录），再按本机重建纯净基线。'
+      ),
+    });
+    advancedHintEl.style.display = 'none';
+    advancedHintEl.style.padding = '8px 12px';
+    advancedHintEl.style.marginTop = '8px';
+    advancedHintEl.style.borderRadius = '6px';
+    advancedHintEl.style.border = '1px solid var(--text-warning)';
+    advancedHintEl.style.color = 'var(--text-warning)';
+
+    let confirmBtnEl!: ButtonComponent;
+    const syncButtonState = () => {
+      advancedHintEl.style.display = this.rebuildRemote ? 'block' : 'none';
+      if (!confirmBtnEl) return;
+      if (this.rebuildRemote) {
+        confirmBtnEl
+          .setButtonText(msg('Archive NAS & rebuild from this device', '归档云端并以本机重建'))
+          .removeCta();
+        confirmBtnEl.buttonEl.addClass('mod-warning');
+      } else {
+        confirmBtnEl.buttonEl.removeClass('mod-warning');
+        confirmBtnEl
+          .setButtonText(msg('Start safe recovery', '开始一键安全恢复'))
+          .setCta();
+      }
+    };
+
+    new Setting(detailsEl)
+      .setName(msg('Rebuild remote folder from this device', '以本机为准重整云端目录'))
+      .setDesc(
+        msg(
+          'Archives current NAS contents into .syno-recovery-backups and re-uploads cleanly from this vault.',
+          '将当前 NAS 文件归档留底后，完全以本机当前笔记为准重新上传。'
+        )
+      )
+      .addToggle((toggle) =>
+        toggle.setValue(this.rebuildRemote).onChange((value) => {
+          this.rebuildRemote = value;
+          syncButtonState();
+        })
+      );
 
     new Setting(this.contentEl)
       .addButton((btn) =>
@@ -294,18 +346,19 @@ class ResetSyncBaselineModal extends Modal {
           this.close();
         })
       )
-      .addButton((btn) =>
-        btn
-          .setButtonText(msg('Reset', '确认重置'))
-          .setCta()
-          .onClick(async () => {
-            this.close();
-            await this.onConfirm();
-          })
-      );
+      .addButton((btn) => {
+        confirmBtnEl = btn;
+        syncButtonState();
+        btn.onClick(async () => {
+          const mode = this.rebuildRemote ? 'rebuild' : 'align';
+          this.close();
+          await this.plugin.runSafeRecovery({ mode });
+        });
+      });
   }
 
   onClose(): void {
     this.contentEl.empty();
   }
 }
+

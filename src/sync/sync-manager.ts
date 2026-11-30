@@ -1,5 +1,8 @@
 import { DiffResult, SyncActionItem, SyncIndex } from '../types';
 import { SynologyApiClient } from '../syno/api-client';
+import { buffersEqual, stripConflictSuffixes } from './conflict-cleaner';
+import { isLegacy1970Timestamp } from './diff-engine';
+
 
 export interface VaultAdapter {
   readBinary(path: string): Promise<ArrayBuffer>;
@@ -65,7 +68,10 @@ export class SyncManager {
     this.currentIndex = currentIndex ? { ...currentIndex } : {};
   }
 
-  async executeSync(diff: DiffResult): Promise<SyncReport> {
+  async executeSync(
+    diff: DiffResult,
+    onCheckpoint?: (snapshot: SyncIndex) => Promise<void> | void
+  ): Promise<SyncReport> {
     if (this.isRunning) {
       throw new Error('Sync is already in progress.');
     }
@@ -81,6 +87,12 @@ export class SyncManager {
       deletedLocalCount: 0,
       errors: [],
       updatedIndex,
+    };
+
+    const checkpoint = async () => {
+      if (onCheckpoint) {
+        await onCheckpoint({ ...updatedIndex });
+      }
     };
 
     try {
@@ -131,6 +143,7 @@ export class SyncManager {
       );
       await runConcurrent(normalUploads, CONCURRENCY_LIMIT, uploadOne);
       await runConcurrent(largeUploads, 1, uploadOne);
+      if (uploads.length > 0) await checkpoint();
 
       // 2. Process Downloads (concurrency 3 for normal files, sequential 1 for >10MB files)
       const downloads = diff.downloads || [];
@@ -169,35 +182,75 @@ export class SyncManager {
       );
       await runConcurrent(normalDownloads, CONCURRENCY_LIMIT, downloadOne);
       await runConcurrent(largeDownloads, 1, downloadOne);
+      if (downloads.length > 0) await checkpoint();
 
-      // 3. Process Conflicts (save safe remote conflict copy, then converge with local copy & update baseline)
+      // 3. Process Conflicts (short-circuit identical bytes; otherwise save backup copy, push both safely & update index)
       const conflicts = diff.conflicts || [];
       for (const item of conflicts) {
         if (!item.remote) continue;
         try {
           const remoteContent = await this.client.downloadFile(item.remote.fullRemotePath);
-          const timestamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+          const localContent = item.local ? await this.vault.readBinary(item.path) : null;
+
           const slashIdx = item.path.lastIndexOf('/');
-          const dir = slashIdx !== -1 ? item.path.substring(0, slashIdx + 1) : '';
+          const folder =
+            slashIdx !== -1
+              ? `${this.remoteRoot}/${item.path.substring(0, slashIdx)}`
+              : this.remoteRoot;
           const fileName =
             slashIdx !== -1 ? item.path.substring(slashIdx + 1) : item.path;
 
-          const extIdx = fileName.lastIndexOf('.');
-          const rawBaseName = extIdx > 0 ? fileName.substring(0, extIdx) : fileName;
-          const ext = extIdx > 0 ? fileName.substring(extIdx) : '';
-          const baseName = rawBaseName.replace(/ \(conflict-syno-[^)]+\)$/, '');
-          const conflictPath = `${dir}${baseName} (conflict-syno-${timestamp})${ext}`;
+          // Zero-overhead byte short-circuit: skip creating redundant conflict copies when content matches
+          if (localContent && item.local && buffersEqual(localContent, remoteContent)) {
+            let remoteMtime = item.remote.mtime;
+            let md5 = item.remote.md5 || item.local.md5;
+            if (isLegacy1970Timestamp(item.remote.mtime, item.local.mtime)) {
+              const localMtime = item.local.mtime || Date.now();
+              await this.client.uploadFile(folder, fileName, localContent, localMtime);
+              const remoteInfo =
+                typeof this.client.getRemoteFileInfo === 'function'
+                  ? await this.client.getRemoteFileInfo(`${folder}/${fileName}`).catch(() => null)
+                  : null;
+              remoteMtime = remoteInfo?.mtime || localMtime;
+              md5 = remoteInfo?.md5 || md5;
+            }
+            updatedIndex[item.path] = {
+              localMtime: item.local.mtime,
+              remoteMtime,
+              size: localContent.byteLength,
+              md5,
+            };
+            continue;
+          }
 
-          const localContent = item.local ? await this.vault.readBinary(item.path) : null;
+          const timestamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+          const cleanBasePath = stripConflictSuffixes(item.path);
+          const cleanSlashIdx = cleanBasePath.lastIndexOf('/');
+          const cleanDir =
+            cleanSlashIdx !== -1 ? cleanBasePath.substring(0, cleanSlashIdx + 1) : '';
+          const cleanFileName =
+            cleanSlashIdx !== -1 ? cleanBasePath.substring(cleanSlashIdx + 1) : cleanBasePath;
 
-          await this.vault.writeBinaryAtomic(conflictPath, remoteContent, item.remote.mtime);
+          const extIdx = cleanFileName.lastIndexOf('.');
+          const baseName = extIdx > 0 ? cleanFileName.substring(0, extIdx) : cleanFileName;
+          const ext = extIdx > 0 ? cleanFileName.substring(extIdx) : '';
+          const conflictFileName = `${baseName} (conflict-syno-${timestamp})${ext}`;
+          const conflictPath = `${cleanDir}${conflictFileName}`;
+
+          const conflictWrittenMtime = await this.vault.writeBinaryAtomic(
+            conflictPath,
+            remoteContent,
+            item.remote.mtime
+          );
+          const actualConflictLocalMtime =
+            typeof conflictWrittenMtime === 'number' &&
+            Number.isFinite(conflictWrittenMtime) &&
+            conflictWrittenMtime > 0
+              ? conflictWrittenMtime
+              : Date.now();
 
           if (item.local && localContent) {
             try {
-              const folder =
-                slashIdx !== -1
-                  ? `${this.remoteRoot}/${item.path.substring(0, slashIdx)}`
-                  : this.remoteRoot;
               const localMtime = item.local.mtime || Date.now();
               await this.client.uploadFile(folder, fileName, localContent, localMtime);
 
@@ -219,11 +272,41 @@ export class SyncManager {
             }
           }
 
+          // Immediately push conflict snapshot to NAS & record index so multi-device edits stay visible
+          // without risking false remote-deletion removal on the next sync
+          try {
+            await this.client.uploadFile(
+              folder,
+              conflictFileName,
+              remoteContent,
+              actualConflictLocalMtime
+            );
+            const conflictRemoteInfo =
+              typeof this.client.getRemoteFileInfo === 'function'
+                ? await this.client
+                    .getRemoteFileInfo(`${folder}/${conflictFileName}`)
+                    .catch(() => null)
+                : null;
+
+            updatedIndex[conflictPath] = {
+              localMtime: actualConflictLocalMtime,
+              remoteMtime: conflictRemoteInfo?.mtime || actualConflictLocalMtime,
+              size: remoteContent.byteLength,
+              md5: conflictRemoteInfo?.md5,
+            };
+          } catch (conflictUploadErr: unknown) {
+            report.errors.push({
+              path: conflictPath,
+              error: formatError(conflictUploadErr),
+            });
+          }
+
           report.conflictCount++;
         } catch (e: unknown) {
           report.errors.push({ path: item.path, error: formatError(e) });
         }
       }
+      if (conflicts.length > 0) await checkpoint();
 
       // 4. Process Remote Deletions
       const deletesRemote = diff.deletesRemote || [];
@@ -238,6 +321,7 @@ export class SyncManager {
           report.errors.push({ path: item.path, error: formatError(e) });
         }
       }
+      if (deletesRemote.length > 0) await checkpoint();
 
       // 5. Process Local Deletions
       const deletesLocal = diff.deletesLocal || [];
@@ -250,6 +334,7 @@ export class SyncManager {
           report.errors.push({ path: item.path, error: formatError(e) });
         }
       }
+      if (deletesLocal.length > 0) await checkpoint();
 
       // 6. Record/refresh Skips into baseline index so converged files stay up-to-date
       const skips = diff.skips || [];

@@ -38,8 +38,14 @@ export function isSessionExpiredError(err: unknown): boolean {
   );
 }
 
+export interface SynoApiErrorDetail {
+  code?: number;
+  path?: string;
+}
+
 export interface SynoApiErrorPayload {
   code?: number;
+  errors?: SynoApiErrorDetail[];
 }
 
 export interface SynoApiResponse<T = Record<string, unknown>> {
@@ -77,6 +83,17 @@ interface FileListData {
   offset?: number;
   files?: SynoRawFileItem[];
 }
+
+interface CopyMoveStartData {
+  taskid?: string;
+}
+
+interface CopyMoveStatusData {
+  finished?: boolean;
+  code?: number;
+  errors?: SynoApiErrorDetail[];
+}
+
 
 function asSynoResponse<T>(raw: unknown): SynoApiResponse<T> | null {
   if (!raw || typeof raw !== 'object') {
@@ -489,4 +506,223 @@ export class SynologyApiClient {
       }
     });
   }
+
+  /**
+   * Creates a folder on Synology NAS idempotently (treats existing folder as success).
+   */
+  async createFolder(
+    parentFolderPath: string,
+    name: string,
+    forceParent = true
+  ): Promise<void> {
+    const cleanParent = parentFolderPath.replace(/\/+$/, '') || '/';
+    const cleanName = name.replace(/^\/+|\/+$/g, '');
+    if (!cleanName) return;
+
+    await this.withSessionRetry(async () => {
+      const sendCreate = async (useJsonArrays: boolean) => {
+        const folderParam = useJsonArrays ? JSON.stringify([cleanParent]) : cleanParent;
+        const nameParam = useJsonArrays ? JSON.stringify([cleanName]) : cleanName;
+        const body =
+          `api=SYNO.FileStation.CreateFolder&version=2&method=create` +
+          `&folder_path=${encodeURIComponent(folderParam)}` +
+          `&name=${encodeURIComponent(nameParam)}` +
+          `&force_parent=${forceParent ? 'true' : 'false'}` +
+          `&_sid=${encodeURIComponent(this.sid)}`;
+        const res = await this.http({
+          url: `${this.baseUrl}/webapi/entry.cgi`,
+          method: 'POST',
+          headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+          body,
+        });
+        return asSynoResponse(res.json);
+      };
+
+      let json = await sendCreate(true);
+      if (json && !json.success && json.error?.code === 101) {
+        json = await sendCreate(false);
+      }
+
+      if (json && json.success) {
+        return;
+      }
+
+      const topCode = json?.error?.code;
+      const subCode = json?.error?.errors?.[0]?.code;
+      const effectiveCode = typeof subCode === 'number' ? subCode : topCode;
+      if (typeof topCode === 'number' && SESSION_EXPIRED_CODES.has(topCode)) {
+        throw new SynologyApiError(
+          `Session expired creating folder ${cleanParent}/${cleanName} (Error code: ${topCode})`,
+          topCode
+        );
+      }
+
+      // Error 1100 may indicate the folder already exists; verify before throwing
+      if (topCode === 1100) {
+        const target = cleanParent === '/' ? `/${cleanName}` : `${cleanParent}/${cleanName}`;
+        const existing = await this.getRemoteFileInfo(target).catch(() => null);
+        if (existing !== null) {
+          return;
+        }
+      }
+
+      throw new SynologyApiError(
+        `Failed to create folder ${cleanParent}/${cleanName} (Error code: ${effectiveCode ?? 'unknown'})`,
+        typeof effectiveCode === 'number' ? effectiveCode : undefined
+      );
+    });
+  }
+
+  /**
+   * Ensures a nested relative folder exists under `remoteRoot`, caching verified segments.
+   */
+  async ensureRemoteFolder(
+    remoteRoot: string,
+    relativeDir: string,
+    verifiedCache?: Set<string>
+  ): Promise<string> {
+    const cleanRoot = remoteRoot.replace(/\/+$/, '');
+    const cleanRel = relativeDir.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+    if (!cleanRel) return cleanRoot;
+
+    const segments = cleanRel.split('/').filter((s) => s.length > 0);
+    let current = cleanRoot;
+    for (const segment of segments) {
+      const next = `${current}/${segment}`;
+      if (!verifiedCache?.has(next)) {
+        await this.createFolder(current, segment, true);
+        verifiedCache?.add(next);
+      }
+      current = next;
+    }
+    return current;
+  }
+
+  /**
+   * Atomically moves remote files/folders into `destFolderPath` via POST CopyMove (remove_src=true).
+   * Batches requests to avoid URL/payload limits and polls task status until finished.
+   */
+  async moveFiles(
+    paths: string[],
+    destFolderPath: string,
+    options?: {
+      overwrite?: boolean;
+      timeoutMs?: number;
+      pollDelaysMs?: number[];
+      batchSize?: number;
+    }
+  ): Promise<void> {
+    if (paths.length === 0) return;
+
+    const cleanDest = destFolderPath.replace(/\/+$/, '');
+    const overwrite = options?.overwrite ?? true;
+    const timeoutMs = options?.timeoutMs ?? 120_000;
+    const pollDelays = options?.pollDelaysMs ?? [500, 1000, 1500, 2000];
+    const batchSize = options?.batchSize ?? 60;
+
+    for (let i = 0; i < paths.length; i += batchSize) {
+      const batch = paths.slice(i, i + batchSize);
+      const taskId = await this.withSessionRetry(async () => {
+        const startMove = async (quoteDest: boolean) => {
+          const destParam = quoteDest ? JSON.stringify(cleanDest) : cleanDest;
+          const body =
+            `api=SYNO.FileStation.CopyMove&version=3&method=start` +
+            `&path=${encodeURIComponent(JSON.stringify(batch))}` +
+            `&dest_folder_path=${encodeURIComponent(destParam)}` +
+            `&remove_src=true` +
+            `&overwrite=${overwrite ? 'true' : 'false'}` +
+            `&_sid=${encodeURIComponent(this.sid)}`;
+          const res = await this.http({
+            url: `${this.baseUrl}/webapi/entry.cgi`,
+            method: 'POST',
+            headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+            body,
+          });
+          return asSynoResponse<CopyMoveStartData>(res.json);
+        };
+
+        let json = await startMove(false);
+        if (json && !json.success && json.error?.code === 101) {
+          json = await startMove(true);
+        }
+
+        if (!json || !json.success || !json.data?.taskid) {
+          const code = json?.error?.code;
+          throw new SynologyApiError(
+            `Failed to start remote move to ${cleanDest} (Error code: ${code ?? 'unknown'})`,
+            typeof code === 'number' ? code : undefined
+          );
+        }
+        return json.data.taskid;
+      });
+
+      const startedAt = Date.now();
+      let pollAttempt = 0;
+
+      while (true) {
+        const delayMs = pollDelays[Math.min(pollAttempt, pollDelays.length - 1)] ?? 1000;
+        if (delayMs > 0) {
+          await new Promise((resolve) => setTimeout(resolve, delayMs));
+        }
+        pollAttempt++;
+
+        const statusData = await this.withSessionRetry(async () => {
+          const body =
+            `api=SYNO.FileStation.CopyMove&version=3&method=status` +
+            `&taskid=${encodeURIComponent(taskId)}` +
+            `&_sid=${encodeURIComponent(this.sid)}`;
+          const res = await this.http({
+            url: `${this.baseUrl}/webapi/entry.cgi`,
+            method: 'POST',
+            headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+            body,
+          });
+          const json = asSynoResponse<CopyMoveStatusData>(res.json);
+          if (!json || !json.success || !json.data) {
+            const code = json?.error?.code;
+            throw new SynologyApiError(
+              `Failed while polling remote move task ${taskId} (Error code: ${code ?? 'unknown'})`,
+              typeof code === 'number' ? code : undefined
+            );
+          }
+          return json.data;
+        });
+
+        if (statusData.finished) {
+          const innerError = statusData.errors?.[0]?.code;
+          const statusCode =
+            typeof statusData.code === 'number' && statusData.code !== 0
+              ? statusData.code
+              : typeof innerError === 'number'
+                ? innerError
+                : undefined;
+          if (statusCode !== undefined) {
+            throw new SynologyApiError(
+              `Remote move to ${cleanDest} failed during execution (Error code: ${statusCode})`,
+              statusCode
+            );
+          }
+          break;
+        }
+
+        if (Date.now() - startedAt > timeoutMs) {
+          // Best-effort task cancellation so orphan background jobs do not linger on NAS
+          await this.http({
+            url: `${this.baseUrl}/webapi/entry.cgi`,
+            method: 'POST',
+            headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+            body:
+              `api=SYNO.FileStation.CopyMove&version=3&method=stop` +
+              `&taskid=${encodeURIComponent(taskId)}` +
+              `&_sid=${encodeURIComponent(this.sid)}`,
+          }).catch(() => undefined);
+
+          throw new SynologyApiError(
+            `Remote move to ${cleanDest} timed out after ${timeoutMs}ms`
+          );
+        }
+      }
+    }
+  }
 }
+

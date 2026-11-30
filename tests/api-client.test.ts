@@ -812,4 +812,109 @@ describe('SynologyApiClient', () => {
     );
     expect(urls.every((u) => u.includes(`_sid=${encodedSid}`))).toBe(true);
   });
+
+  it('should create folders idempotently with JSON array params and 101/1100 fallbacks (v1.3.8)', async () => {
+    const mockHttp: HttpRequester = vi
+      .fn()
+      // 1. Error 101 triggers unbracketed retry
+      .mockResolvedValueOnce({ status: 200, json: { success: false, error: { code: 101 } } })
+      .mockResolvedValueOnce({ status: 200, json: { success: true } })
+      // 2. Error 1100 triggers getRemoteFileInfo check and succeeds when folder already exists
+      .mockResolvedValueOnce({
+        status: 200,
+        json: { success: false, error: { code: 1100, errors: [{ code: 1100 }] } },
+      })
+      .mockResolvedValueOnce({
+        status: 200,
+        json: {
+          success: true,
+          data: { files: [{ path: '/v/.syno-recovery-backups', additional: { size: 0 } }] },
+        },
+      });
+
+    const client = new SynologyApiClient('https://my-nas.quickconnect.to', mockHttp);
+    client.setSid('sid_test');
+
+    await client.createFolder('/v', '.syno-recovery-backups');
+    const calls = (mockHttp as ReturnType<typeof vi.fn>).mock.calls;
+    expect((calls[0][0] as HttpRequestOptions).method).toBe('POST');
+    expect(String((calls[0][0] as HttpRequestOptions).body)).toContain(
+      `folder_path=${encodeURIComponent('["/v"]')}`
+    );
+    expect(String((calls[1][0] as HttpRequestOptions).body)).toContain(
+      `folder_path=${encodeURIComponent('/v')}`
+    );
+
+    await expect(
+      client.createFolder('/v', '.syno-recovery-backups')
+    ).resolves.toBeUndefined();
+  });
+
+  it('should move files via POST CopyMove with remove_src=true, batching, polling, and timeout cancellation (v1.3.8)', async () => {
+    let statusCalls = 0;
+    const mockHttp: HttpRequester = vi.fn().mockImplementation(async (opts: HttpRequestOptions) => {
+      const body = String(opts.body || '');
+      if (body.includes('method=start')) {
+        return { status: 200, json: { success: true, data: { taskid: 'task_move_1' } } };
+      }
+      if (body.includes('method=status')) {
+        statusCalls++;
+        return {
+          status: 200,
+          json: { success: true, data: { finished: statusCalls % 2 === 0 } },
+        };
+      }
+      if (body.includes('method=stop')) {
+        return { status: 200, json: { success: true } };
+      }
+      return { status: 400 };
+    });
+
+    const client = new SynologyApiClient('https://my-nas.quickconnect.to', mockHttp);
+    client.setSid('sid_move');
+
+    // Batch 3 files with batchSize=2 -> 2 CopyMove batches
+    await client.moveFiles(['/v/a.md', '/v/b.md', '/v/c.md'], '/v/.syno-recovery-backups/run1', {
+      batchSize: 2,
+      pollDelaysMs: [0],
+    });
+
+    const calls = (mockHttp as ReturnType<typeof vi.fn>).mock.calls.map(
+      (c) => c[0] as HttpRequestOptions
+    );
+    const startCalls = calls.filter((c) => String(c.body).includes('method=start'));
+    expect(startCalls).toHaveLength(2);
+    expect(startCalls.every((c) => c.method === 'POST')).toBe(true);
+    expect(startCalls.every((c) => String(c.body).includes('remove_src=true'))).toBe(true);
+    expect(String(startCalls[0].body)).toContain(
+      encodeURIComponent(JSON.stringify(['/v/a.md', '/v/b.md']))
+    );
+    expect(String(startCalls[1].body)).toContain(encodeURIComponent(JSON.stringify(['/v/c.md'])));
+
+    // Timeout case calls method=stop and throws
+    const hangingHttp: HttpRequester = vi.fn().mockImplementation(async (opts: HttpRequestOptions) => {
+      const body = String(opts.body || '');
+      if (body.includes('method=start')) {
+        return { status: 200, json: { success: true, data: { taskid: 'task_hang' } } };
+      }
+      if (body.includes('method=status')) {
+        return { status: 200, json: { success: true, data: { finished: false } } };
+      }
+      return { status: 200, json: { success: true } };
+    });
+    const slowClient = new SynologyApiClient('https://my-nas.quickconnect.to', hangingHttp);
+    slowClient.setSid('sid_hang');
+
+    await expect(
+      slowClient.moveFiles(['/v/stuck.md'], '/v/.syno-recovery-backups/run1', {
+        timeoutMs: 1,
+        pollDelaysMs: [5],
+      })
+    ).rejects.toThrow(/timed out/i);
+    const stopCalled = (hangingHttp as ReturnType<typeof vi.fn>).mock.calls.some((c) =>
+      String((c[0] as HttpRequestOptions).body).includes('method=stop')
+    );
+    expect(stopCalled).toBe(true);
+  });
 });
+

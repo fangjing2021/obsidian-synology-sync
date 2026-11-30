@@ -788,4 +788,102 @@ describe('SyncManager', () => {
     // Baseline remains un-bumped so next sync finishes converging without losing edits
     expect(report.updatedIndex?.['shared.md']).toEqual(initialIndex['shared.md']);
   });
+
+  it('should short-circuit identical-byte conflicts without creating redundant conflict copies (v1.3.8)', async () => {
+    const identical = new TextEncoder().encode('identical note text').buffer;
+    const mockVault: VaultAdapter = {
+      readBinary: vi.fn().mockResolvedValue(identical),
+      writeBinaryAtomic: vi.fn(),
+      deleteFile: vi.fn(),
+    };
+    const mockApiClient = {
+      downloadFile: vi.fn().mockResolvedValue(identical),
+      uploadFile: vi.fn().mockResolvedValue(undefined),
+      getRemoteFileInfo: vi.fn().mockResolvedValue({ mtime: T_NOW, size: identical.byteLength }),
+    } as unknown as SynologyApiClient;
+
+    const manager = new SyncManager(mockApiClient, mockVault, '/homes/user/Vault');
+    const report = await manager.executeSync({
+      uploads: [],
+      downloads: [],
+      conflicts: [
+        {
+          path: 'same.md',
+          action: 'conflict',
+          local: { path: 'same.md', mtime: T_NOW, size: identical.byteLength },
+          remote: {
+            path: 'same.md',
+            fullRemotePath: '/homes/user/Vault/same.md',
+            isdir: false,
+            mtime: 1794000000, // legacy 1970 timestamp gets healed cleanly on short-circuit too
+            size: identical.byteLength,
+          },
+        },
+      ],
+      deletesRemote: [],
+      deletesLocal: [],
+      skips: [],
+    });
+
+    expect(report.conflictCount).toBe(0);
+    expect(mockVault.writeBinaryAtomic).not.toHaveBeenCalled();
+    expect(mockApiClient.uploadFile).toHaveBeenCalledTimes(1);
+    expect(report.updatedIndex?.['same.md']).toEqual({
+      localMtime: T_NOW,
+      remoteMtime: T_NOW,
+      size: identical.byteLength,
+      md5: undefined,
+    });
+  });
+
+  it('should immediately upload new conflict snapshot to NAS and index conflictPath to prevent remote-deletion loss (v1.3.8)', async () => {
+    const localBuf = new TextEncoder().encode('mobile edit').buffer;
+    const remoteBuf = new TextEncoder().encode('desktop edit 500 chars').buffer;
+
+    const mockVault: VaultAdapter = {
+      readBinary: vi.fn().mockResolvedValue(localBuf),
+      writeBinaryAtomic: vi.fn().mockResolvedValue(T_NOW),
+      deleteFile: vi.fn(),
+    };
+    const mockApiClient = {
+      downloadFile: vi.fn().mockResolvedValue(remoteBuf),
+      uploadFile: vi.fn().mockResolvedValue(undefined),
+      getRemoteFileInfo: vi.fn().mockResolvedValue({ mtime: T_NOW, size: remoteBuf.byteLength }),
+    } as unknown as SynologyApiClient;
+
+    const manager = new SyncManager(mockApiClient, mockVault, '/homes/user/Vault');
+    const report = await manager.executeSync({
+      uploads: [],
+      downloads: [],
+      conflicts: [
+        {
+          path: 'docs/plan.md',
+          action: 'conflict',
+          local: { path: 'docs/plan.md', mtime: T_NOW, size: localBuf.byteLength },
+          remote: {
+            path: 'docs/plan.md',
+            fullRemotePath: '/homes/user/Vault/docs/plan.md',
+            isdir: false,
+            mtime: T_OLD,
+            size: remoteBuf.byteLength,
+          },
+        },
+      ],
+      deletesRemote: [],
+      deletesLocal: [],
+      skips: [],
+    });
+
+    expect(report.conflictCount).toBe(1);
+    expect(report.errors).toHaveLength(0);
+    expect(mockApiClient.uploadFile).toHaveBeenCalledTimes(2);
+    const conflictPath = (mockVault.writeBinaryAtomic as ReturnType<typeof vi.fn>).mock.calls[0][0] as string;
+    expect(report.updatedIndex?.[conflictPath]).toEqual({
+      localMtime: T_NOW,
+      remoteMtime: T_NOW,
+      size: remoteBuf.byteLength,
+      md5: undefined,
+    });
+  });
 });
+

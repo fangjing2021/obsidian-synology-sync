@@ -2,7 +2,7 @@
 
 - **项目名称**：Synology QuickSync (`synology-quicksync`)
 - **作者**：`fang`
-- **当前版本**：`1.3.7`
+- **当前版本**：`1.3.8`
 - **群晖同步目标路径**：`/homes/username/ObsidianVault`
 
 ---
@@ -10,7 +10,7 @@
 ## 一、项目架构与核心特性
 
 1. **群晖服务端零改动**：
-   - 100% 基于群晖 DSM 原生内置的 **File Station Web API**（`SYNO.API.Auth`、`SYNO.FileStation.List`、`Upload`、`Download`、`Delete`），无需在 NAS 上部署 Docker、WebDAV 或第三方服务。
+   - 100% 基于群晖 DSM 原生内置的 **File Station Web API**（`SYNO.API.Auth`、`SYNO.FileStation.List`、`Upload`、`Download`、`Delete`、`CreateFolder`、`CopyMove`），无需在 NAS 上部署 Docker、WebDAV 或第三方服务。
 2. **全平台原生支持（Mac / Windows / iOS / Android）**：
    - 网络层统一采用 Obsidian 原生 `requestUrl` 接口，完全规避 CORS 跨域限制与移动端兼容性问题。
 3. **局域网与外网 QuickConnect 双模自适应穿透**：
@@ -19,11 +19,24 @@
 4. **安全 3-Way 双向增量同步、删除同步与冲突保护**：
    - 引入持久化状态快照基准（`lastSyncIndex`），实现真正的三方增量对比；
    - 支持文件双端删除同步（本地删除移入系统回收站），彻底杜绝已删文件复活；
-   - 多端同时修改同一笔记时自动生成带时间戳的冲突副本（`*.conflict-syno-<timestamp>.md`），绝不静默覆盖丢失数据。
+   - 多端同时修改同一笔记时自动生成带时间戳的冲突副本（`*.conflict-syno-<timestamp>.md`），绝不静默覆盖丢失数据，并支持一键双端去重归档恢复。
 
 ---
 
 ## 二、版本更新日志 (Changelog)
+
+### [1.3.8] - 2026-11-30
+- **真正「一键安全恢复」闭环（无需手动换远端目录，`recovery-manager.ts` / `conflict-cleaner.ts` / `settings-tab.ts` / `main.ts`）**：
+  - 将设置页按钮升级为 **One-click safe recovery（一键安全恢复）** 全自动闭环，并加入命令面板（`Repair and recover sync`）、报错/防误删拦截可点击通知按钮与桌面端异常状态栏点击直达入口：
+    - **先连后清幂等保护**：恢复前强制重置连接缓存并探测 NAS 可达性；若当前断网或鉴权失败直接中止，绝不清空原有同步索引。
+    - **双端冲突智能去重清理（零丢失、零远端下载流量）**：本地侧剥离多层嵌套 `(conflict-syno-...)` 后缀并通过 WebCrypto `SHA-256` 分组去重，将冗余副本安全移入 `.trash` 回收站（双端均无主文件的孤立副本自动就地保留最新 1 份，绝不丢失）；群晖侧通过原生 `SYNO.FileStation.CreateFolder` 与 `POST` 批量 `SYNO.FileStation.CopyMove`（`remove_src=true`）按相对目录零流量归档进内置忽略目录 `.syno-recovery-backups/<timestamp>/conflicts/`。
+    - **无基线内容校验安全对齐（含 `1970` 无基线修复 & 10MB 熔断）**：重整对账时对 `<= 10MB` 大小一致文件比对真实字节，内容相同零覆盖直接重建基线（若 NAS 仍为 `1970` 异常时间戳则自动重传修复）；内容真有差异时保存冲突备份，绝不静默覆盖；`> 10MB` 同大小文件安全跳过防移动端 OOM。
+    - **折叠高阶「原地归档并按本机重建云端」选项**：弹窗默认收起高级开关（开启时切换 `mod-warning` 警示确认按钮），可将远端顶层目录内容秒级归档留底至 `.syno-recovery-backups/<timestamp>/snapshot/`，按本机纯净重建原远端目录。
+- **根治多端冲突回弹与嵌套炸库（`sync-manager.ts` / `diff-engine.ts`）**：
+  - **字节短路去重**：生成冲突前优先核对内存已有双端字节，内容一致直接收敛对齐，不再产生无效冲突副本。
+  - **单层冲突闭环与永不嵌套**：新产生的冲突快照立即上传 NAS 并记录至 `syncIndex`，防止其他设备不可见或误判远端删除；路径已有 `(conflict-syno-...)` 标记时严禁再次嵌套叠加。
+  - **`.syno-sync-meta.json` 恢复纪元协同**：跨设备检测到 `recoveryEpoch` 变更时自动随同步去重清理本地旧冲突；遇到 `rebuild` 模式自动利用本机旧 `syncIndex` 区分离线新改（安全保留上传）与重建剔除旧笔记（安全移入 `.trash` 防复活）；配合 `cleanedConflictsAt` 水位线自动拦截未升级老版本客户端重新上传的历史旧冲突副本。
+- **测试套件**：新增 `conflict-cleaner.test.ts` 与 `recovery-manager.test.ts`，共 **7 个测试文件、112 / 112 全部通过**。
 
 ### [1.3.7] - 2026-11-29
 - **升级自愈与极简恢复体验（面向普通用户零门槛修复）**：

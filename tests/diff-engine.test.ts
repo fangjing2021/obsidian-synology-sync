@@ -423,4 +423,49 @@ describe('DiffEngine', () => {
       expect(isSuspiciousMassLocalDeletion(0, 5, 2)).toBe(false);
     });
   });
+
+  describe('Non-nested Conflict & Recovery Rules (v1.3.8)', () => {
+    it('should converge concurrently modified conflict copies without queuing nested conflict generation', () => {
+      const conflictPath = 'notes/demo (conflict-syno-2026-10-26T14-24-36).md';
+      const localFiles: LocalFileItem[] = [{ path: conflictPath, mtime: T_BASE + 20_000, size: 120 }];
+      const remoteFiles: RemoteFileItem[] = [
+        {
+          path: conflictPath,
+          fullRemotePath: `/vault/${conflictPath}`,
+          isdir: false,
+          mtime: T_BASE + 15_000,
+          size: 95,
+        },
+      ];
+      const index = {
+        [conflictPath]: { localMtime: T_BASE, remoteMtime: T_BASE, size: 80 },
+      };
+
+      const diffUpload = computeDiff(localFiles, remoteFiles, [], index);
+      expect(diffUpload.conflicts).toHaveLength(0);
+      expect(diffUpload.uploads.map((u) => u.path)).toEqual([conflictPath]);
+      expect(diffUpload.uploads[0].reason).toBe('Converge conflict copy without nesting');
+
+      const diffDownload = computeDiff(
+        [{ path: conflictPath, mtime: T_NEWER, size: 120 }],
+        remoteFiles,
+        [],
+        index
+      );
+      expect(diffDownload.conflicts).toHaveLength(0);
+      expect(diffDownload.downloads.map((d) => d.path)).toEqual([conflictPath]);
+      expect(diffDownload.downloads[0].reason).toBe('Converge conflict copy without nesting');
+    });
+
+    it('should label baselineless 1970 NAS timestamp with repair reason cleanly', () => {
+      const diff = computeDiff(
+        [{ path: 'legacy.md', mtime: T_BASE, size: 50 }],
+        [{ path: 'legacy.md', fullRemotePath: '/vault/legacy.md', isdir: false, mtime: 1794000000, size: 50 }],
+        []
+      );
+      expect(diff.uploads).toHaveLength(1);
+      expect(diff.uploads[0].reason).toBe('Repair legacy 1970 remote timestamp');
+    });
+  });
 });
+

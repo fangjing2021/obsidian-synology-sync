@@ -1,4 +1,10 @@
-import { LocalFileItem, RemoteFileItem, DiffResult, SyncIndex } from '../types';
+import { LocalFileItem, RemoteFileItem, DiffResult, SyncIndex, SyncIndexEntry } from '../types';
+import { isConflictFilePath } from './conflict-cleaner';
+
+export const RECOVERY_SYSTEM_IGNORE_PATTERNS = [
+  '.syno-recovery-backups/**',
+  '.syno-sync-meta.json',
+];
 
 function globToRegExpSource(pattern: string): string {
   return pattern
@@ -69,9 +75,66 @@ const YEAR_2000_SEC = 946684800;
  * Normalize millisecond Unix timestamp to integer seconds for +-2s tolerance comparison.
  * Internal contract requires all mtime values to be in milliseconds.
  */
-function toSeconds(mtimeMs: number): number {
+export function toSeconds(mtimeMs: number): number {
   if (!Number.isFinite(mtimeMs) || mtimeMs <= 0) return 0;
   return Math.floor(mtimeMs / 1000);
+}
+
+/**
+ * Detects pre-v1.3.5 seconds-as-ms legacy 1970 remote timestamps when local timestamp is modern (>= year 2000).
+ */
+export function isLegacy1970Timestamp(remoteMtimeMs: number, localMtimeMs: number): boolean {
+  return (
+    remoteMtimeMs > 0 &&
+    remoteMtimeMs < LEGACY_1970_MS_UPPER_BOUND &&
+    toSeconds(localMtimeMs) >= YEAR_2000_SEC
+  );
+}
+
+/**
+ * Checks whether a local file was edited or resized relative to its last baseline record.
+ */
+export function isLocalModifiedFromBaseline(
+  local: Pick<LocalFileItem, 'mtime' | 'size'>,
+  last: Pick<SyncIndexEntry, 'localMtime' | 'size'>
+): boolean {
+  const localMtimeSec = toSeconds(local.mtime);
+  const lastLocalMtimeSec = toSeconds(last.localMtime);
+  return Math.abs(localMtimeSec - lastLocalMtimeSec) > 2 || local.size !== last.size;
+}
+
+function pushDivergence(
+  result: DiffResult,
+  path: string,
+  local: LocalFileItem,
+  remote: RemoteFileItem,
+  reason: string
+): void {
+  // Never generate nested "(conflict-syno-A) (conflict-syno-B)" copies on existing conflict files
+  if (isConflictFilePath(path)) {
+    const localSec = toSeconds(local.mtime);
+    const remoteSec = toSeconds(remote.mtime);
+    if (localSec > remoteSec || (localSec === remoteSec && local.size >= remote.size)) {
+      result.uploads.push({
+        path,
+        action: 'upload',
+        local,
+        remote,
+        reason: 'Converge conflict copy without nesting',
+      });
+    } else {
+      result.downloads.push({
+        path,
+        action: 'download',
+        local,
+        remote,
+        reason: 'Converge conflict copy without nesting',
+      });
+    }
+    return;
+  }
+
+  result.conflicts.push({ path, action: 'conflict', local, remote, reason });
 }
 
 export function computeDiff(
@@ -111,9 +174,7 @@ export function computeDiff(
     if (!remote) {
       // Local exists, Remote does not exist
       if (last) {
-        const localMtimeSec = toSeconds(local.mtime);
-        const lastLocalMtimeSec = toSeconds(last.localMtime);
-        const localModified = Math.abs(localMtimeSec - lastLocalMtimeSec) > 2 || local.size !== last.size;
+        const localModified = isLocalModifiedFromBaseline(local, last);
 
         if (!localModified) {
           result.deletesLocal.push({ path, action: 'delete_local', local, reason: 'Deleted on remote' });
@@ -135,12 +196,7 @@ export function computeDiff(
 
       if (last) {
         // Auto-heal unchanged <= v1.3.4 1970 NAS timestamps instead of triggering false downloads/conflicts
-        if (
-          remote.mtime > 0 &&
-          remote.mtime < LEGACY_1970_MS_UPPER_BOUND &&
-          localMtimeSec >= YEAR_2000_SEC &&
-          remote.size === last.size
-        ) {
+        if (isLegacy1970Timestamp(remote.mtime, local.mtime) && remote.size === last.size) {
           result.uploads.push({
             path,
             action: 'upload',
@@ -152,11 +208,10 @@ export function computeDiff(
         }
 
         // 3-way comparison against last sync baseline
-        const lastLocalMtimeSec = toSeconds(last.localMtime);
         const lastRemoteMtimeSec = toSeconds(last.remoteMtime);
 
         const localChanged =
-          (Math.abs(localMtimeSec - lastLocalMtimeSec) > 2 || local.size !== last.size) &&
+          isLocalModifiedFromBaseline(local, last) &&
           !(local.md5 && last.md5 && local.md5 === last.md5);
 
         const remoteChanged =
@@ -173,21 +228,29 @@ export function computeDiff(
           if (Math.abs(localMtimeSec - remoteMtimeSec) <= 2 && local.size === remote.size) {
             result.skips.push({ path, action: 'skip', local, remote, reason: 'Both modified to identical size and timestamp' });
           } else {
-            result.conflicts.push({ path, action: 'conflict', local, remote, reason: 'Concurrent modification on both sides' });
+            pushDivergence(result, path, local, remote, 'Concurrent modification on both sides');
           }
         }
       } else {
         // Fallback: 2-way comparison (first sync without index)
-        if (localMtimeSec > remoteMtimeSec + 2) {
+        if (isLegacy1970Timestamp(remote.mtime, local.mtime)) {
+          result.uploads.push({
+            path,
+            action: 'upload',
+            local,
+            remote,
+            reason: 'Repair legacy 1970 remote timestamp',
+          });
+        } else if (localMtimeSec > remoteMtimeSec + 2) {
           result.uploads.push({ path, action: 'upload', local, remote, reason: 'Local newer' });
         } else if (remoteMtimeSec > localMtimeSec + 2) {
           result.downloads.push({ path, action: 'download', local, remote, reason: 'Remote newer' });
         } else {
           if (local.md5 && remote.md5) {
-            result.conflicts.push({ path, action: 'conflict', local, remote, reason: 'Concurrent modification' });
+            pushDivergence(result, path, local, remote, 'Concurrent modification');
           } else {
             if (local.size !== remote.size) {
-              result.conflicts.push({ path, action: 'conflict', local, remote, reason: 'Concurrent modification' });
+              pushDivergence(result, path, local, remote, 'Concurrent modification');
             } else {
               result.skips.push({ path, action: 'skip', local, remote, reason: 'Same mtime and size (assumed unchanged)' });
             }

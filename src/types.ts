@@ -71,3 +71,12 @@ export interface DiffResult {
   deletesLocal: SyncActionItem[];
   skips: SyncActionItem[];
 }
+
+export type RecoveryMode = 'align' | 'rebuild';
+
+export interface RecoveryMeta {
+  recoveryEpoch: string;
+  mode: RecoveryMode;
+  cleanedConflictsAt: number;
+}
+
